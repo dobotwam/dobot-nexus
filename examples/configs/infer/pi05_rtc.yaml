@@ -1,0 +1,25 @@
+# Pi0.5 Real-Time Chunking (RTC) inference template (auto-selects prefix or guided mode).
+extends: pi05.yaml
+
+exp:
+  name: pi05_rtc_infer
+
+model:
+  artifact: ${env:PI05_ARTIFACT,runs/pi05_rtc/checkpoints/latest.txt}
+
+inference:
+  num_steps: 10
+  execute_steps: 25
+  seed: 42
+  warmup: true
+  rtc:
+    enabled: true
+    mode: auto
+    inference_delay: null
+    execution_horizon: 16
+    prefix_schedule: exp
+    max_guidance_weight: 10.0
+    control_hz: 20.0
+    delay_percentile: 0.95
+    delay_margin_steps: 1
+    async_execution: true

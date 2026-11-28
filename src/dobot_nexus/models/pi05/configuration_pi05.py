@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
 from dobot_nexus.core.config import resolve_autocast
+from dobot_nexus.modules.rtc import TrainRTCConfig, restore_artifact_rtc_config
 
 TRAINING_RECIPE = "openpi_augmax041_fp32_v1"
 
@@ -73,6 +74,7 @@ def resolve_core_settings(config, *, mode):
         if "model_action_dim" in model and model.model_action_dim != trained_dim:
             raise ValueError("Cannot override trained model.model_action_dim.")
         model["model_action_dim"] = trained_dim
+        restore_artifact_rtc_config(model, saved.model, metadata)
     if default not in {"legacy", "openpi"}:
         raise ValueError("model.operator_numerics must be 'legacy' or 'openpi'.")
     model["operator_numerics"] = default
@@ -154,6 +156,7 @@ class Pi05Config:
     discrete_state_input: bool = True
     operator_numerics: str = "legacy"
     autocast: str = "auto"
+    rtc: TrainRTCConfig = field(default_factory=TrainRTCConfig)
 
     @classmethod
     def from_config(cls, config, *, mode: str) -> Pi05Config:
@@ -190,6 +193,7 @@ class Pi05Config:
             else model.get("inference_parameter_precision", compute_precision)
         )
         operator_numerics, max_token_len = resolve_core_settings(config, mode=mode)
+        rtc_cfg = TrainRTCConfig.from_mapping(model.get("rtc"))
         result = cls(
             checkpoint=checkpoint,
             precision=compute_precision,
@@ -215,6 +219,7 @@ class Pi05Config:
             model_action_dim=model.get("model_action_dim", 32),
             max_token_len=max_token_len,
             operator_numerics=operator_numerics,
+            rtc=rtc_cfg,
         )
         result.validate()
         if (mode == "infer" and result.torch_dtype == torch.float32
@@ -300,6 +305,7 @@ class Pi05Config:
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
                 raise ValueError(f"Pi0.5 model.{name} must be a positive integer.")
+        self.rtc.validate_horizon(self.action_horizon)
         if type(self.model_action_dim) is not int or self.model_action_dim <= 0:
             raise ValueError("Pi0.5 model.model_action_dim must be a positive integer.")
         if self.model_action_dim < max(self.state_dim, self.action_dim):

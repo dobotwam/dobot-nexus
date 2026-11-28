@@ -88,6 +88,29 @@ class Pi0DataAdapter(BaseDataAdapter):
             model_kwargs=_move_model_kwargs(getattr(value, "model_kwargs", {}), device),
         )
 
+    def encode_prefix_actions(
+        self,
+        prefix_actions: Any,
+        raw_state: np.ndarray,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, int]:
+        horizon = int(self.config.action_horizon)
+        bounded = prefix_actions
+        if hasattr(bounded, "ndim") and bounded.ndim == 2:
+            bounded = bounded[:horizon]
+        elif hasattr(bounded, "ndim") and bounded.ndim == 3:
+            bounded = bounded[:, :horizon]
+        encoded = self.pipeline.encode_actions(bounded, np.asarray(raw_state))
+        batch_size = int(encoded.shape[0])
+        valid_len = min(int(encoded.shape[1]), horizon)
+        static = np.zeros(
+            (batch_size, horizon, self.config.model_action_dim),
+            dtype=np.float32,
+        )
+        if valid_len > 0:
+            static[:, :valid_len, :] = encoded[:, :valid_len, :]
+        return torch.from_numpy(static).to(device, non_blocking=True), valid_len
+
     def decode_actions(
         self,
         actions: Any,

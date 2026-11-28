@@ -79,8 +79,8 @@ class TorchPi05Engine:
 
     Capture/compilation is lazy, after the model reaches its inference device.
     Graphs are bounded by an LRU of shapes/steps, never by input values. All
-    observation, noise and optional memory tensors are refreshed on every call.
-    Call ``clear`` before replacing parameters/storage or moving the core.
+    observation, noise and optional memory/RTC prefix tensors are refreshed on
+    every call. Call ``clear`` before replacing parameters/storage or moving the core.
     """
 
     def __init__(self, core, *, compile=False, cuda_graph=False,
@@ -153,7 +153,7 @@ class TorchPi05Engine:
 
         return openpi_ops
 
-    def _sample(self, inputs, num_steps, modulations=None):
+    def _sample(self, inputs, num_steps, modulations=None, *, rtc_clean_time=0.0):
         observation, noise, model_kwargs = inputs
         callbacks = {}
         if self.compile_enabled:
@@ -186,28 +186,74 @@ class TorchPi05Engine:
                         fn, options=options, fullgraph=True, dynamic=False,
                     ) for fn in (self.core.build_prefix_cache, self.core.run_suffix))
             callbacks = dict(zip(("_prefix_fn", "_suffix_fn"), self._compiled))
+        rtc_mask = model_kwargs.get("rtc_prefix_mask")
         if modulations is not None:
             suffix = callbacks.get("_suffix_fn", self.core.run_suffix)
-            steps = iter(modulations)
+            if rtc_mask is not None:
+                step_modulations, clean_modulations = modulations
+                steps = iter(step_modulations)
+                mask_3d = rtc_mask[:, :, None]
 
-            def with_modulations(*args, **kwargs):
-                return suffix(*args, cached_modulations=next(steps), **kwargs)
+                def with_modulations(*args, **kwargs):
+                    step_mods = next(steps)
+                    blended = tuple(
+                        torch.where(mask_3d, c_mod, s_mod)
+                        for c_mod, s_mod in zip(clean_modulations, step_mods, strict=True)
+                    )
+                    return suffix(*args, cached_modulations=blended, **kwargs)
+            else:
+                steps = iter(modulations)
+
+                def with_modulations(*args, **kwargs):
+                    return suffix(*args, cached_modulations=next(steps), **kwargs)
 
             callbacks["_suffix_fn"] = with_modulations
         if getattr(self.core, "memory_encoder", None) is not None:
             callbacks["_cache_memory"] = True
+        extra_kwargs = {"rtc_clean_time": rtc_clean_time} if rtc_mask is not None else {}
         return self.core.sample_actions(
-            observation, noise=noise, num_steps=num_steps, **model_kwargs, **callbacks,
+            observation,
+            noise=noise,
+            num_steps=num_steps,
+            **extra_kwargs,
+            **model_kwargs,
+            **callbacks,
         )
 
     @torch.inference_mode()
-    def sample_actions(self, observation, *, num_steps=10, noise=None, rng=None,
-                       **model_kwargs):
+    def sample_actions(
+        self,
+        observation,
+        *,
+        num_steps=10,
+        noise=None,
+        rng=None,
+        inference_delay=0,
+        rtc_clean_time=0.0,
+        **model_kwargs,
+    ):
         if num_steps <= 0:
             raise ValueError("SamplingOptions.num_steps must be positive.")
+        horizon = int(getattr(self.core, "action_horizon", 0)) or int(
+            noise.shape[1] if noise is not None else 50
+        )
+        eff_delay = (
+            min(
+                max(int(inference_delay), 0),
+                int(model_kwargs["prefix_actions"].shape[1]),
+                horizon,
+            )
+            if model_kwargs.get("prefix_actions") is not None
+            else 0
+        )
         if not self.compile_enabled and not self.cuda_graph_enabled:
+            extra = (
+                {"inference_delay": eff_delay, "rtc_clean_time": rtc_clean_time}
+                if eff_delay > 0
+                else {}
+            )
             return self.core.sample_actions(
-                observation, num_steps=num_steps, noise=noise, rng=rng, **model_kwargs,
+                observation, num_steps=num_steps, noise=noise, rng=rng, **extra, **model_kwargs,
             )
         if self.core.training:
             raise RuntimeError("Pi0.5 inference acceleration requires model.eval().")
@@ -222,15 +268,36 @@ class TorchPi05Engine:
                 device=device, dtype=getattr(self.core, "sampling_noise_dtype", torch.float32),
                 generator=rng,
             )
+        if eff_delay > 0 and model_kwargs.get("prefix_actions") is not None:
+            step_idx = torch.arange(noise.shape[1], device=device)[None, :]
+            rtc_mask = (step_idx < eff_delay).expand(observation.state.shape[0], -1).contiguous()
+            model_kwargs = {**model_kwargs, "rtc_prefix_mask": rtc_mask}
+        else:
+            model_kwargs = {
+                k: v
+                for k, v in model_kwargs.items()
+                if k not in {"prefix_actions", "rtc_prefix_mask"}
+            }
         inputs = (observation, noise, model_kwargs)
         with self._lock:
             if not self.cuda_graph_enabled:
-                return self._sample(inputs, num_steps)
+                return self._sample(inputs, num_steps, rtc_clean_time=rtc_clean_time)
             if any(tensor.device != device for tensor in _tensor_leaves(inputs)):
                 raise ValueError("All Pi0.5 CUDA Graph inputs must be on the same CUDA device.")
             # Capture bakes in autocast's operator casts and cached modulations.
             # Identical input dtypes do not imply identical internal arithmetic.
-            key = (num_steps, _signature(inputs), _autocast_signature(device.type))
+            # Note: `eff_delay` is encoded dynamically in `rtc_prefix_mask`, so varying
+            # delays reuse one captured RTC graph without recapturing or cache eviction!
+            key = (
+                (num_steps, _signature(inputs), _autocast_signature(device.type))
+                if "rtc_prefix_mask" not in model_kwargs
+                else (
+                    num_steps,
+                    float(rtc_clean_time),
+                    _signature(inputs),
+                    _autocast_signature(device.type),
+                )
+            )
             with torch.cuda.device(device):
                 entry = self._graphs.get(key)
                 if entry is None:
@@ -245,7 +312,12 @@ class TorchPi05Engine:
                         device.type, enabled=torch.is_autocast_enabled(device.type),
                         dtype=torch.get_autocast_dtype(device.type), cache_enabled=False,
                     ):
-                        entry = self._capture(inputs, num_steps, device)
+                        entry = self._capture(
+                            inputs,
+                            num_steps,
+                            device,
+                            rtc_clean_time=rtc_clean_time,
+                        )
                     self._graphs[key] = entry
                 self._graphs.move_to_end(key)
                 stream = torch.cuda.current_stream(device)
@@ -258,8 +330,9 @@ class TorchPi05Engine:
                 entry.ready.record(stream)
                 return output
 
-    def _capture(self, inputs, num_steps, device):
+    def _capture(self, inputs, num_steps, device, *, rtc_clean_time=0.0):
         static = _map_tensors(inputs, lambda tensor: tensor.detach().clone())
+        has_rtc_mask = "rtc_prefix_mask" in static[2]
         stream = torch.cuda.Stream(device=device)
         stream.wait_stream(torch.cuda.current_stream(device))
         # Compile/autotune and initialize library workspaces before capture.
@@ -269,17 +342,30 @@ class TorchPi05Engine:
             # once per captured batch/step schedule, outside graph replay.
             modulations = None
             if getattr(self.core, "pi05", False):
-                from .conditioning import prepare_modulations
+                from .conditioning import prepare_modulations, prepare_rtc_modulations
 
-                modulations = prepare_modulations(
-                    self.core, static[0], static[1], num_steps,
-                )
+                if has_rtc_mask:
+                    modulations = prepare_rtc_modulations(
+                        self.core, static[0], static[1], num_steps, rtc_clean_time=rtc_clean_time
+                    )
+                else:
+                    modulations = prepare_modulations(self.core, static[0], static[1], num_steps)
             for _ in range(3):
-                self._sample(static, num_steps, modulations)
+                self._sample(
+                    static,
+                    num_steps,
+                    modulations,
+                    rtc_clean_time=rtc_clean_time,
+                )
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            output = self._sample(static, num_steps, modulations)
+            output = self._sample(
+                static,
+                num_steps,
+                modulations,
+                rtc_clean_time=rtc_clean_time,
+            )
         ready = torch.cuda.Event()
         ready.record(stream)
         self.capture_count += 1

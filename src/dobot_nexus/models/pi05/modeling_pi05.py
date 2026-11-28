@@ -17,6 +17,13 @@ from dobot_nexus.models.pi05.configuration_pi05 import Pi05Config
 from dobot_nexus.models.pi05.data_adapter_pi05 import Pi05DataAdapter
 from dobot_nexus.models.pi05.torch_core.source import load_core_source
 from dobot_nexus.models.pi05.training import load_core_checkpoint
+from dobot_nexus.modules.rtc import (
+    blend_action_chunks,
+    guided_denoise_step,
+    masked_rtc_loss,
+    rtc_training_metrics,
+    sample_inference_delays,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -83,6 +90,12 @@ class Pi05Model(BaseVLAModule):
             )
         self.adapter = self._build_adapter(self.core_source.Observation)
 
+    @property
+    def rtc_modes(self) -> tuple[str, ...]:
+        if self.pi05_config.rtc.enabled:
+            return ("prefix", "guided", "blend")
+        return ("guided", "prefix", "blend")
+
     def reset_inference_acceleration(self) -> None:
         """Release captured storage before changing the core's device/weights."""
         if self.torch_engine is not None:
@@ -132,10 +145,12 @@ class Pi05Model(BaseVLAModule):
         config.model["operator_numerics"] = self.pi05_config.operator_numerics
         config.model["max_token_len"] = self.pi05_config.max_token_len
         config.model["training_recipe"] = self.root_config.model.training_recipe
+        if self.pi05_config.rtc.enabled or "rtc" in config.model:
+            config.model["rtc"] = self.pi05_config.rtc.to_dict()
         return loader
 
     def training_step(self, batch) -> TrainOutput:
-        """Compute the reference flow-matching BC objective."""
+        """Compute the reference or RTC prefix-conditioned flow-matching objective."""
         if self.mode != "train":
             raise RuntimeError("training_step is only available in train mode.")
         assert self.core_model is not None
@@ -144,16 +159,53 @@ class Pi05Model(BaseVLAModule):
         # Do not re-seed per step or maintain an uncheckpointed model RNG.
         rng = (torch.cuda.default_generators[device.index]
                if device.type == "cuda" else torch.default_generator)
+        if not self.pi05_config.rtc.enabled:
+            loss_per_step = self.core_model.compute_loss(
+                batch["observation"], batch["actions"], train=True, rng=rng,
+                **batch.get("model_kwargs", {}),
+            )
+            loss = loss_per_step.mean()
+            return TrainOutput(
+                loss=loss,
+                metrics={
+                    "bc_loss": loss.detach(),
+                    "flow_loss": loss.detach(),
+                },
+            )
+
+        batch_size, horizon = int(batch["actions"].shape[0]), int(batch["actions"].shape[1])
+        delay_seed = int(torch.randint(0, 2**63 - 1, (1,), device=device, generator=rng).item())
+        delay_rng = torch.Generator(device=device).manual_seed(delay_seed)
+        delays = sample_inference_delays(
+            batch_size,
+            horizon,
+            self.pi05_config.rtc,
+            generator=delay_rng,
+            device=device,
+        )
         loss_per_step = self.core_model.compute_loss(
-            batch["observation"], batch["actions"], train=True, rng=rng,
+            batch["observation"],
+            batch["actions"],
+            train=True,
+            rng=rng,
+            rtc_delays=delays,
             **batch.get("model_kwargs", {}),
         )
-        loss = loss_per_step.mean()
+        step_indices = torch.arange(horizon, device=device, dtype=torch.long)[None, :]
+        loss_mask = step_indices >= delays[:, None]
+        loss = masked_rtc_loss(loss_per_step, loss_mask)
+        valid_tokens = loss_mask.detach().to(dtype=torch.float32).sum()
+        total_tokens = torch.tensor(float(loss_mask.numel()), device=device, dtype=torch.float32)
         return TrainOutput(
             loss=loss,
             metrics={
                 "bc_loss": loss.detach(),
                 "flow_loss": loss.detach(),
+                **rtc_training_metrics(delays, loss_mask),
+            },
+            aux={
+                "loss_valid_tokens": valid_tokens,
+                "loss_total_tokens": total_tokens,
             },
         )
 
@@ -165,72 +217,205 @@ class Pi05Model(BaseVLAModule):
         if self.mode != "infer":
             raise RuntimeError("predict_action_chunk is only available in infer mode.")
         assert self.core_model is not None
-        parameter = next(self.core_model.parameters())
-        encoded = self.adapter.move_encoded(
-            self.adapter.encode_observation(observation), parameter.device
-        )
-        generator = None
-        if options.seed is not None:
-            generator = torch.Generator(device=parameter.device)
-            generator.manual_seed(int(options.seed))
-        noise = options.noise
-        if noise is not None:
-            noise = torch.as_tensor(
-                noise, device=parameter.device,
-                # Match sample_actions' generated noise and the JAX boundary.
-                # Casting supplied noise to the weight dtype also quantizes
-                # the Euler state and changes the fixed-noise parity test.
-                dtype=getattr(self.core_model, "sampling_noise_dtype", torch.float32),
-            )
-            if noise.ndim == 2:
-                noise = noise[None]
-            expected_noise = (
-                observation.batch_size,
-                self.pi05_config.action_horizon,
-                self.pi05_config.model_action_dim,
-            )
-            if tuple(noise.shape) != expected_noise:
-                raise ValueError(
-                    f"Pi0.5 Torch noise must have shape {expected_noise} or "
-                    f"{expected_noise[1:]}, got {tuple(noise.shape)}."
-                )
+        rtc = getattr(options, "rtc", None)
+        rtc_mode = "off"
+        if rtc is not None and rtc.active:
+            rtc_mode = self.rtc_modes[0] if rtc.mode == "auto" else rtc.mode
+
         num_steps = int(options.num_steps or self.pi05_config.num_steps)
         if num_steps <= 0:
             raise ValueError("SamplingOptions.num_steps must be positive.")
 
-        started = time.perf_counter()
-        if self.torch_engine is None:
-            from dobot_nexus.models.pi05.openpi_torch import TorchPi05Engine
-
-            self.torch_engine = TorchPi05Engine(
-                self.core_model,
-                compile=self.pi05_config.torch_compile,
-                cuda_graph=self.pi05_config.cuda_graph,
-                compile_mode=self.pi05_config.torch_compile_mode,
-                preserve_precision=self.pi05_config.torch_compile_preserve_precision,
-                max_graphs=self.pi05_config.cuda_graph_max_entries,
-            )
+        parameter = next(self.core_model.parameters())
         compute_dtype = self.pi05_config.torch_dtype
-        with torch.inference_mode(), torch.autocast(
-            device_type=parameter.device.type,
-            dtype=compute_dtype,
-            enabled=(self.pi05_config.autocast == "auto"
-                     and parameter.dtype != compute_dtype and compute_dtype != torch.float32),
-        ):
-            actions = self.torch_engine.sample_actions(
-                encoded.observation,
-                num_steps=num_steps,
-                noise=noise,
-                rng=generator,
-                **encoded.model_kwargs,
+        autocast_enabled = (
+            self.pi05_config.autocast == "auto"
+            and parameter.dtype != compute_dtype
+            and compute_dtype != torch.float32
+        )
+        rtc_aux: dict[str, object] | None = None
+
+        if rtc_mode == "guided" and rtc is not None:
+            if not hasattr(self.adapter, "encode_prefix_actions"):
+                raise RuntimeError("Pi0.5 guided RTC requires adapter.encode_prefix_actions.")
+            # Disable any caller-level torch.inference_mode() before constructing
+            # observation, KV-cache, noise, or prefix tensors used by autograd VJP.
+            with torch.inference_mode(False), torch.no_grad():
+                encoded = self.adapter.move_encoded(
+                    self.adapter.encode_observation(observation), parameter.device
+                )
+                generator = None
+                if options.seed is not None:
+                    generator = torch.Generator(device=parameter.device)
+                    generator.manual_seed(int(options.seed))
+                noise = options.noise
+                if noise is not None:
+                    noise = torch.as_tensor(
+                        noise,
+                        device=parameter.device,
+                        dtype=getattr(self.core_model, "sampling_noise_dtype", torch.float32),
+                    )
+                    if noise.is_inference():
+                        noise = noise.clone()
+                    if noise.ndim == 2:
+                        noise = noise[None]
+                    expected_noise = (
+                        observation.batch_size,
+                        self.pi05_config.action_horizon,
+                        self.pi05_config.model_action_dim,
+                    )
+                    if tuple(noise.shape) != expected_noise:
+                        raise ValueError(
+                            f"Pi0.5 Torch noise must have shape {expected_noise} or "
+                            f"{expected_noise[1:]}, got {tuple(noise.shape)}."
+                        )
+                started = time.perf_counter()
+                prefix_tensor, valid_len = self.adapter.encode_prefix_actions(
+                    rtc.prefix_actions, encoded.raw_state, parameter.device
+                )
+                exec_horizon = min(
+                    int(
+                        rtc.execution_horizon
+                        if rtc.execution_horizon is not None
+                        else max(int(rtc.inference_delay) + 8, 10)
+                    ),
+                    valid_len,
+                    self.pi05_config.action_horizon,
+                )
+                eff_delay = min(int(rtc.inference_delay), exec_horizon)
+
+                def _guided_step(x_t, t_val, denoiser_fn):
+                    return guided_denoise_step(
+                        x_t,
+                        time=t_val,
+                        prefix_actions=prefix_tensor[:, :valid_len],
+                        inference_delay=eff_delay,
+                        execution_horizon=exec_horizon,
+                        denoiser_fn=denoiser_fn,
+                        valid_action_dim=self.pi05_config.action_dim,
+                        schedule=rtc.prefix_schedule,
+                        max_guidance_weight=rtc.max_guidance_weight,
+                    )
+
+                with torch.autocast(
+                    device_type=parameter.device.type,
+                    dtype=compute_dtype,
+                    enabled=autocast_enabled,
+                ):
+                    actions = self.core_model.sample_actions(
+                        encoded.observation,
+                        num_steps=num_steps,
+                        noise=noise,
+                        rng=generator,
+                        _step_fn=_guided_step,
+                        _cache_memory=getattr(self.core_model, "memory_encoder", None) is not None,
+                        **encoded.model_kwargs,
+                    )
+            rtc_aux = {
+                "mode": "guided",
+                "inference_delay": eff_delay,
+                "execution_horizon": exec_horizon,
+            }
+        else:
+            encoded = self.adapter.move_encoded(
+                self.adapter.encode_observation(observation), parameter.device
             )
+            generator = None
+            if options.seed is not None:
+                generator = torch.Generator(device=parameter.device)
+                generator.manual_seed(int(options.seed))
+            noise = options.noise
+            if noise is not None:
+                noise = torch.as_tensor(
+                    noise,
+                    device=parameter.device,
+                    # Match sample_actions' generated noise and the JAX boundary.
+                    # Casting supplied noise to the weight dtype also quantizes
+                    # the Euler state and changes the fixed-noise parity test.
+                    dtype=getattr(self.core_model, "sampling_noise_dtype", torch.float32),
+                )
+                if noise.ndim == 2:
+                    noise = noise[None]
+                expected_noise = (
+                    observation.batch_size,
+                    self.pi05_config.action_horizon,
+                    self.pi05_config.model_action_dim,
+                )
+                if tuple(noise.shape) != expected_noise:
+                    raise ValueError(
+                        f"Pi0.5 Torch noise must have shape {expected_noise} or "
+                        f"{expected_noise[1:]}, got {tuple(noise.shape)}."
+                    )
+            started = time.perf_counter()
+            if self.torch_engine is None:
+                from dobot_nexus.models.pi05.openpi_torch import TorchPi05Engine
+
+                self.torch_engine = TorchPi05Engine(
+                    self.core_model,
+                    compile=self.pi05_config.torch_compile,
+                    cuda_graph=self.pi05_config.cuda_graph,
+                    compile_mode=self.pi05_config.torch_compile_mode,
+                    preserve_precision=self.pi05_config.torch_compile_preserve_precision,
+                    max_graphs=self.pi05_config.cuda_graph_max_entries,
+                )
+            extra_sample_kwargs: dict[str, object] = {}
+            if rtc_mode == "prefix" and rtc is not None:
+                if not hasattr(self.adapter, "encode_prefix_actions"):
+                    raise RuntimeError("Pi0.5 prefix RTC requires adapter.encode_prefix_actions.")
+                prefix_tensor, valid_len = self.adapter.encode_prefix_actions(
+                    rtc.prefix_actions, encoded.raw_state, parameter.device
+                )
+                eff_delay = min(
+                    int(rtc.inference_delay), valid_len, self.pi05_config.action_horizon
+                )
+                if eff_delay > 0:
+                    extra_sample_kwargs["prefix_actions"] = prefix_tensor
+                    extra_sample_kwargs["inference_delay"] = eff_delay
+                rtc_aux = {"mode": "prefix", "inference_delay": eff_delay}
+
+            with torch.inference_mode(), torch.autocast(
+                device_type=parameter.device.type,
+                dtype=compute_dtype,
+                enabled=autocast_enabled,
+            ):
+                actions = self.torch_engine.sample_actions(
+                    encoded.observation,
+                    num_steps=num_steps,
+                    noise=noise,
+                    rng=generator,
+                    **extra_sample_kwargs,
+                    **encoded.model_kwargs,
+                )
+
         # Copying to the host is the completion boundary, just as in the JAX
         # engine. Graph replay otherwise reports only CPU dispatch latency.
         host_actions = actions.detach().to(device="cpu", dtype=torch.float32).numpy()
         model_ms = (time.perf_counter() - started) * 1000.0
-        output = self.adapter.decode_actions(
-            host_actions, aux={"raw_state": encoded.raw_state},
-        )
+        decode_aux: dict[str, object] = {"raw_state": encoded.raw_state}
+        if rtc_aux is not None:
+            decode_aux["rtc"] = rtc_aux
+        output = self.adapter.decode_actions(host_actions, aux=decode_aux)
+        if rtc_mode == "blend" and rtc is not None:
+            exec_horizon = min(
+                int(
+                    rtc.execution_horizon
+                    if rtc.execution_horizon is not None
+                    else max(int(rtc.inference_delay) + 8, 10)
+                ),
+                self.pi05_config.action_horizon,
+            )
+            output.actions = blend_action_chunks(
+                output.actions,
+                rtc.prefix_actions,
+                inference_delay=rtc.inference_delay,
+                execution_horizon=exec_horizon,
+                schedule=rtc.prefix_schedule,
+            )
+            output.aux["rtc"] = {
+                "mode": "blend",
+                "inference_delay": int(rtc.inference_delay),
+                "execution_horizon": exec_horizon,
+            }
         output.timing.update({
             "model_ms": model_ms,
             "total_ms": (time.perf_counter() - started) * 1000.0,
@@ -299,6 +484,8 @@ class Pi05Model(BaseVLAModule):
             )
         if self.root_config.get("model", {}).get("training_recipe"):
             metadata["training_recipe"] = self.root_config["model"]["training_recipe"]
+        if self.pi05_config.rtc.enabled:
+            metadata["rtc"] = self.pi05_config.rtc.to_dict()
         return metadata
 
     def export_backend_state_dict(

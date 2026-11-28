@@ -168,7 +168,7 @@ class RMSNorm(nn.Module):
         target_dtype = self.ada_modulation.weight.dtype
         modulation = self.ada_modulation(cond.to(target_dtype))  # (..., 3*dim)
         scale, shift, gate = torch.chunk(modulation, 3, dim=-1)
-        if x.dim() == 3:
+        if x.dim() == 3 and scale.dim() == 2:
             scale = scale.unsqueeze(-2)
             shift = shift.unsqueeze(-2)
             gate = gate.unsqueeze(-2)

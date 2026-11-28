@@ -148,13 +148,18 @@ def _time_embedding(
     with torch.autocast(pos.device.type, dtype=autocast_dtype, enabled=autocast_dtype is not None):
         fraction = torch.linspace(0.0, 1.0, embedding_dim // 2, device=pos.device, dtype=torch.float32)
         period = min_period * (max_period / min_period) ** fraction
-        radians = torch.einsum("i,j->ij", pos.float(), 1.0 / period * 2 * torch.pi)
+        inv_period = 1.0 / period * 2 * torch.pi
+        radians = (
+            torch.einsum("i,j->ij", pos.float(), inv_period)
+            if pos.dim() == 1
+            else torch.einsum("...i,j->...ij", pos.float(), inv_period)
+        )
         return torch.cat([torch.sin(radians), torch.cos(radians)], dim=-1).to(pos.dtype)
 
 
 @_time_embedding.register_fake
 def _(pos, embedding_dim, min_period=0.004, max_period=4.0, autocast_dtype=None):
-    return torch.empty((pos.shape[0], embedding_dim), device=pos.device, dtype=pos.dtype)
+    return torch.empty((*pos.shape, embedding_dim), device=pos.device, dtype=pos.dtype)
 
 
 def time_embedding(pos, embedding_dim, min_period=0.004, max_period=4.0):

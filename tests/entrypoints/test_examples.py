@@ -164,9 +164,11 @@ class UserExamplesTest(unittest.TestCase):
             "pi0.yaml",
             "pi0_recap.yaml",
             "pi0_memory.yaml",
+            "pi0_rtc.yaml",
             "pi05.yaml",
             "pi05_recap.yaml",
             "pi05_memory.yaml",
+            "pi05_rtc.yaml",
         }
         self.assertEqual(
             {path.name for path in TRAIN_CONFIGS.glob("*.yaml")},

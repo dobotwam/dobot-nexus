@@ -51,3 +51,7 @@ RLToken adaptation: `compute_loss(..., _return_prefix=True)` also returns the
 same forward's prefix hidden states and validity mask. The default flow loss,
 random streams and parameter keys are unchanged. Token operators live outside
 this core and detach the prefix before reconstruction.
+
+`pi0.py` and `gemma.py` also support optional tokenwise flow timesteps, prefix
+action pinning, and step guidance callbacks for Training-Time and Inference-Time
+Real-Time Chunking (RTC) without adding parameters or changing checkpoint keys.

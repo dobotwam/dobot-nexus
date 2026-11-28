@@ -403,6 +403,48 @@ class Pi0Pipeline:
             raw_state,
         )
 
+    def encode_actions(self, value: Any, raw_state: np.ndarray) -> np.ndarray:
+        actions = _as_numpy(value)
+        if actions.ndim == 2:
+            actions = actions[None]
+        if actions.ndim != 3:
+            raise ValueError(f"Pi0 prefix actions must be [L,A] or [B,L,A], got {actions.shape}.")
+        if actions.shape[2] != self.model_config.action_dim:
+            raise ValueError(
+                f"Expected Pi0 action_dim={self.model_config.action_dim}, got {actions.shape[2]}."
+            )
+        horizon = int(self.model_config.action_horizon)
+        valid_len = min(int(actions.shape[1]), horizon)
+        actions = actions[:, :valid_len, :]
+        state_arr = np.asarray(raw_state, dtype=np.float32)
+        if state_arr.ndim == 1:
+            state_arr = state_arr[None]
+        batch_size = int(state_arr.shape[0])
+        if actions.shape[0] == 1 and batch_size > 1:
+            actions = np.broadcast_to(
+                actions, (batch_size, valid_len, actions.shape[2])
+            )
+        if actions.shape[0] != batch_size:
+            raise ValueError(
+                f"Pi0 prefix batch {actions.shape[0]} != state batch {batch_size}."
+            )
+        if valid_len == 0:
+            return np.zeros((batch_size, 0, self.model_config.model_action_dim), dtype=np.float32)
+        transformed = apply_action_transform(
+            actions.astype(np.float64, copy=False), state_arr, self.action_transform
+        )
+        if valid_len < horizon:
+            full_transformed = np.zeros(
+                (batch_size, horizon, self.model_config.action_dim), dtype=np.float64
+            )
+            full_transformed[:, :valid_len, :] = transformed
+        else:
+            full_transformed = transformed
+        stats = self._resolved_stats()["actions"]
+        normalized = normalize(full_transformed, stats)[:, :valid_len, :]
+        padded = _pad_last_dim(normalized, self.model_config.model_action_dim)
+        return np.ascontiguousarray(padded, dtype=np.float32)
+
     def decode_actions(self, value: Any, raw_state: np.ndarray) -> np.ndarray:
         actions = _as_numpy(value)
         if actions.ndim == 2:
