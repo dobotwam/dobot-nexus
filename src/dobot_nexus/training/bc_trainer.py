@@ -254,6 +254,9 @@ class BCTrainer:
         window_started = time.perf_counter()
         window_step = global_step
         optimizer.zero_grad(set_to_none=True)
+        accum_weighted_loss = 0.0
+        accum_valid_tokens = 0.0
+        accum_ref_tokens = 0.0
 
         while global_step < max_steps:
             try:
@@ -267,6 +270,7 @@ class BCTrainer:
                 raw_batch = next(iterator)
             batches_in_epoch += 1
 
+            effective_masked_loss: float | None = None
             with self.runtime.accumulate(model):
                 unwrapped = self.runtime.unwrap_model(model)
                 batch = unwrapped.adapter.encode_train_batch(raw_batch, self.runtime.device)
@@ -274,11 +278,47 @@ class BCTrainer:
                     output = model(batch)
                 if not isinstance(output, TrainOutput):
                     raise TypeError(f"training_step must return TrainOutput, got {type(output)!r}.")
-                self.runtime.require_finite(output.loss, label="training loss")
-                self.runtime.backward(output.loss)
+                valid_tok = (
+                    output.aux.get("loss_valid_tokens") if isinstance(output.aux, dict) else None
+                )
+                total_tok = (
+                    output.aux.get("loss_total_tokens") if isinstance(output.aux, dict) else None
+                )
+                if valid_tok is not None and total_tok is not None:
+                    v_cnt = float(valid_tok.detach().float().item())
+                    t_cnt = float(total_tok.detach().float().item())
+                    backward_loss = output.loss.float() * (v_cnt / max(t_cnt, 1.0))
+                    self.runtime.require_finite(backward_loss, label="training loss")
+                    self.runtime.backward(backward_loss)
+                    accum_weighted_loss += float(output.loss.detach().float().item()) * v_cnt
+                    accum_valid_tokens += v_cnt
+                    accum_ref_tokens += t_cnt
+                else:
+                    self.runtime.require_finite(output.loss, label="training loss")
+                    self.runtime.backward(output.loss)
 
                 if not self.runtime.sync_gradients:
                     continue
+                if accum_valid_tokens > 0.0:
+                    stats_vec = torch.tensor(
+                        [accum_weighted_loss, accum_valid_tokens, accum_ref_tokens],
+                        device=self.runtime.device,
+                        dtype=torch.float64,
+                    )
+                    if torch.distributed.is_available() and torch.distributed.is_initialized():
+                        torch.distributed.all_reduce(stats_vec, op=torch.distributed.ReduceOp.SUM)
+                    global_loss_sum = float(stats_vec[0].item())
+                    global_valid_tok = float(stats_vec[1].item())
+                    global_ref_tok = float(stats_vec[2].item())
+                    accum_weighted_loss = 0.0
+                    accum_valid_tokens = 0.0
+                    accum_ref_tokens = 0.0
+                    if global_valid_tok > 0.0:
+                        grad_scale = global_ref_tok / global_valid_tok
+                        for param in model.parameters():
+                            if param.grad is not None:
+                                param.grad.mul_(grad_scale)
+                        effective_masked_loss = global_loss_sum / global_valid_tok
                 grad_norm = self.runtime.clip_grad_norm_(model.parameters(), grad_clip)
                 self.runtime.require_finite(grad_norm, label="gradient norm")
                 optimizer.step()
@@ -291,7 +331,14 @@ class BCTrainer:
                 global_step += 1
 
             last_metrics = {key: _to_float(value) for key, value in output.metrics.items()}
-            last_metrics.setdefault("loss", _to_float(output.loss))
+            if effective_masked_loss is not None:
+                last_metrics["loss"] = effective_masked_loss
+                if "bc_loss" in last_metrics:
+                    last_metrics["bc_loss"] = effective_masked_loss
+                if "flow_loss" in last_metrics:
+                    last_metrics["flow_loss"] = effective_masked_loss
+            else:
+                last_metrics.setdefault("loss", _to_float(output.loss))
             last_metrics["grad_norm"] = _to_float(grad_norm)
             last_metrics["lr"] = float(optimizer.param_groups[0]["lr"])
 

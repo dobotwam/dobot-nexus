@@ -7,6 +7,7 @@ from typing import Any
 
 import numpy as np
 
+from dobot_nexus.core.contracts import RTCGuidanceOptions
 from dobot_nexus.inference.handlers import PredictionHandler
 
 OPENPI_TO_NEXUS_IMAGES = {
@@ -53,6 +54,24 @@ def _image_to_hwc_uint8(value: Any, name: str, image_size: tuple[int, int]) -> n
             f"OpenPI image {name!r} must have size {image_size}, got {image.shape[:2]}."
         )
     return np.ascontiguousarray(image)
+
+
+def _parse_openpi_rtc(observation: Mapping[str, Any]) -> RTCGuidanceOptions | None:
+    raw_rtc = observation.get("rtc")
+    if isinstance(raw_rtc, RTCGuidanceOptions):
+        return raw_rtc
+    if isinstance(raw_rtc, Mapping):
+        return RTCGuidanceOptions(**dict(raw_rtc))
+    if raw_rtc is not None:
+        raise TypeError(f"OpenPI observation.rtc must be a mapping, got {type(raw_rtc)!r}.")
+    if observation.get("prefix_actions") is not None:
+        return RTCGuidanceOptions(
+            mode=str(observation.get("rtc_mode", "auto")),
+            prefix_actions=observation["prefix_actions"],
+            inference_delay=int(observation.get("inference_delay", 0)),
+            execution_horizon=observation.get("execution_horizon"),
+        )
+    return None
 
 
 def build_nexus_observation(
@@ -159,7 +178,11 @@ class NexusOpenPiPolicy:
             default_prompt=self.default_prompt,
             camera_mapping=self.camera_mapping,
         )
-        result = self.prediction(canonical, replay_seed=observation.get("replay_seed"))
+        rtc_options = _parse_openpi_rtc(observation)
+        call_kwargs: dict[str, Any] = {"replay_seed": observation.get("replay_seed")}
+        if rtc_options is not None:
+            call_kwargs["rtc"] = rtc_options
+        result = self.prediction(canonical, **call_kwargs)
         actions = np.asarray(result["actions"], dtype=np.float32)
         expected = (
             1,
@@ -189,6 +212,7 @@ def build_openpi_metadata(
         **policy_identity(policy),
         "protocol": OPENPI_PROTOCOL_NAME,
         "supports_replay_seed": True,
+        "supports_rtc": True,
         "policy_spec": policy.spec.to_dict(),
         "input_schema": {
             "state": [policy.spec.state_dim],
