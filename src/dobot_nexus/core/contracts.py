@@ -10,6 +10,9 @@ from dobot_nexus.core.rl_contracts import EncodedActionBatch as EncodedActionBat
 from dobot_nexus.core.rl_contracts import RLFeatureBatch as RLFeatureBatch
 from dobot_nexus.core.rl_contracts import RLFeatureSpec as RLFeatureSpec
 
+RTC_MODES = ("off", "auto", "prefix", "guided", "blend")
+RTC_SCHEDULES = ("exp", "linear", "ones", "zeros")
+
 
 def _as_numpy(value: Any) -> np.ndarray:
     try:
@@ -133,12 +136,125 @@ class ObservationBatch:
 
 
 @dataclass(frozen=True)
+class RTCGuidanceOptions:
+    """Per-request Real-Time Chunking (RTC) conditioning and guidance options."""
+
+    mode: str = "auto"
+    prefix_actions: np.ndarray | None = None
+    inference_delay: int = 0
+    execution_horizon: int | None = None
+    prefix_schedule: str = "exp"
+    max_guidance_weight: float = 10.0
+
+    def __post_init__(self) -> None:
+        # PyYAML parses unquoted `off` as boolean False; normalize it like runtime.autocast.
+        raw_mode = "off" if self.mode is False else self.mode
+        if isinstance(raw_mode, bool) or not isinstance(raw_mode, str):
+            raise ValueError(
+                f"RTCGuidanceOptions.mode must be one of {RTC_MODES}, got {self.mode!r}."
+            )
+        normalized_mode = raw_mode.lower()
+        if normalized_mode not in RTC_MODES:
+            raise ValueError(
+                f"RTCGuidanceOptions.mode must be one of {RTC_MODES}, got {self.mode!r}."
+            )
+        object.__setattr__(self, "mode", normalized_mode)
+
+        if isinstance(self.prefix_schedule, bool) or not isinstance(self.prefix_schedule, str):
+            raise ValueError(
+                f"RTCGuidanceOptions.prefix_schedule must be one of {RTC_SCHEDULES}, "
+                f"got {self.prefix_schedule!r}."
+            )
+        normalized_schedule = self.prefix_schedule.lower()
+        if normalized_schedule not in RTC_SCHEDULES:
+            raise ValueError(
+                f"RTCGuidanceOptions.prefix_schedule must be one of {RTC_SCHEDULES}, "
+                f"got {self.prefix_schedule!r}."
+            )
+        object.__setattr__(self, "prefix_schedule", normalized_schedule)
+
+        if type(self.inference_delay) is not int or self.inference_delay < 0:
+            raise ValueError(
+                "RTCGuidanceOptions.inference_delay must be a non-negative integer, "
+                f"got {self.inference_delay!r}."
+            )
+        if self.execution_horizon is not None and (
+            type(self.execution_horizon) is not int or self.execution_horizon <= 0
+        ):
+            raise ValueError(
+                "RTCGuidanceOptions.execution_horizon must be a positive integer when set, "
+                f"got {self.execution_horizon!r}."
+            )
+        if isinstance(self.max_guidance_weight, bool) or not isinstance(
+            self.max_guidance_weight, int | float | np.floating
+        ):
+            raise ValueError(
+                "RTCGuidanceOptions.max_guidance_weight must be a positive float, "
+                f"got {self.max_guidance_weight!r}."
+            )
+        weight = float(self.max_guidance_weight)
+        if not np.isfinite(weight) or weight <= 0.0:
+            raise ValueError(
+                "RTCGuidanceOptions.max_guidance_weight must be finite and positive, "
+                f"got {self.max_guidance_weight!r}."
+            )
+        object.__setattr__(self, "max_guidance_weight", weight)
+
+        if self.prefix_actions is not None:
+            prefix = _as_numpy(self.prefix_actions)
+            if prefix.ndim == 2:
+                prefix = prefix[None, ...]
+            if prefix.ndim != 3:
+                raise ValueError(
+                    "RTCGuidanceOptions.prefix_actions must have shape [L,A] or [B,L,A], "
+                    f"got {prefix.shape}."
+                )
+            if prefix.shape[0] <= 0 or prefix.shape[2] <= 0:
+                raise ValueError(
+                    "RTCGuidanceOptions.prefix_actions batch and action_dim must be positive, "
+                    f"got {prefix.shape}."
+                )
+            if prefix.dtype == np.bool_ or not (
+                np.issubdtype(prefix.dtype, np.floating)
+                or np.issubdtype(prefix.dtype, np.integer)
+            ):
+                raise TypeError(
+                    "RTCGuidanceOptions.prefix_actions must use a numeric array dtype, "
+                    f"got {prefix.dtype}."
+                )
+            prefix = np.ascontiguousarray(prefix, dtype=np.float32).copy()
+            if prefix.size > 0 and not np.isfinite(prefix).all():
+                raise ValueError("RTCGuidanceOptions.prefix_actions contains non-finite values.")
+            prefix.setflags(write=False)
+            object.__setattr__(self, "prefix_actions", prefix)
+
+    @property
+    def active(self) -> bool:
+        return (
+            self.mode != "off"
+            and self.prefix_actions is not None
+            and self.prefix_actions.shape[1] > 0
+        )
+
+
+@dataclass(frozen=True)
 class SamplingOptions:
     seed: int | None = None
     noise: Any | None = None
     num_steps: int | None = None
     deterministic: bool = False
     collect_timing: bool = True
+    rtc: RTCGuidanceOptions | None = None
+
+    def __post_init__(self) -> None:
+        if self.rtc is not None and not isinstance(self.rtc, RTCGuidanceOptions):
+            if isinstance(self.rtc, dict):
+                object.__setattr__(self, "rtc", RTCGuidanceOptions(**self.rtc))
+            else:
+                raise TypeError(
+                    "SamplingOptions.rtc must be RTCGuidanceOptions or dict, "
+                    f"got {type(self.rtc)!r}."
+                )
 
 
 @dataclass
@@ -156,7 +272,9 @@ class PolicyOutput:
             raise ValueError(f"actions must have shape [B,H,A], got {actions.shape}.")
         self.actions = np.ascontiguousarray(actions, dtype=np.float32)
         if not all(self.actions.shape) or not np.isfinite(self.actions).all():
-            raise ValueError("actions must have nonempty dimensions and contain only finite values.")
+            raise ValueError(
+                "actions must have nonempty dimensions and contain only finite values."
+            )
         if self.valid_mask is not None:
             mask = _as_numpy(self.valid_mask)
             if mask.shape != self.actions.shape[:2] or mask.dtype != np.bool_:

@@ -71,6 +71,7 @@ namespaces = false
 "dobot_nexus.models.pi05.torch_core" = ["LICENSE", "NOTICE.md"]
 "dobot_nexus.algorithms.recap" = ["NOTICE.md"]
 "dobot_nexus.algorithms.recap.value" = ["requirements.txt", "NOTICE.md"]
+"dobot_nexus.modules.rtc" = ["README.md"]
 "dobot_nexus.modules.value" = ["README.md"]
 "dobot_nexus.modules.value.fusion" = ["requirements.txt", "NOTICE.md"]
 

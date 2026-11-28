@@ -85,6 +85,16 @@ class BaseVLAModule(nn.Module, ABC):
     def policy_spec(self) -> PolicySpec:
         raise NotImplementedError
 
+    @property
+    def rtc_modes(self) -> tuple[str, ...]:
+        """Ordered native RTC modes supported inside ``predict_action_chunk``.
+
+        When non-empty, ``rtc_modes[0]`` selects the model's preferred mode for
+        ``RTCGuidanceOptions(mode='auto')``. Models returning ``()`` automatically
+        receive universal chunk-space soft blending from ``InferencePolicy``.
+        """
+        return ()
+
     def get_param_groups(self, optim_config) -> Any:
         return self.parameters()
 
