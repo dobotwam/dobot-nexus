@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from dobot_nexus.core.config import Config
-from dobot_nexus.core.experiment import Experiment
+from dobot_nexus.core.experiment import Experiment, save_run_config
 from dobot_nexus.training.bc_trainer import BCTrainer
 
 
@@ -53,10 +53,36 @@ class ExperimentTest(unittest.TestCase):
             shared = []
             main = SimpleNamespace(is_main_process=True,
                                    broadcast_object=lambda value: (shared.append(value), value)[1])
-            with mock.patch("dobot_nexus.core.experiment.save_config", side_effect=OSError("disk full")):
+            with mock.patch(
+                "dobot_nexus.core.experiment.save_config", side_effect=OSError("disk full")
+            ):
                 with self.assertRaisesRegex(RuntimeError, "disk full"):
                     Experiment.from_config(self.config(root), runtime=main)
             worker = SimpleNamespace(is_main_process=False,
                                      broadcast_object=lambda value: shared.pop(0))
             with self.assertRaisesRegex(RuntimeError, "disk full"):
                 Experiment.from_config(self.config(root), runtime=worker)
+
+    def test_failed_config_refresh_keeps_previous_file_and_reports_error_on_each_rank(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = self.config(root)
+            experiment = Experiment.from_config(config)
+            path = experiment.run_dir / "config_resolved.yaml"
+            original = path.read_bytes()
+            shared = []
+            main = SimpleNamespace(is_main_process=True,
+                                   broadcast_object=lambda value: (shared.append(value), value)[1])
+            worker = SimpleNamespace(is_main_process=False,
+                                     broadcast_object=lambda value: shared.pop(0))
+
+            def fail_during_write(config, path):
+                path.write_text("partial")
+                raise OSError("disk full")
+
+            with mock.patch("dobot_nexus.core.experiment.save_config",
+                            side_effect=fail_during_write) as write:
+                for runtime in (main, worker):
+                    with self.assertRaisesRegex(RuntimeError, "disk full"):
+                        save_run_config(config, experiment.run_dir, runtime=runtime)
+                write.assert_called_once()
+            self.assertEqual(path.read_bytes(), original)

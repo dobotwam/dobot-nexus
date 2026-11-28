@@ -1,0 +1,402 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import torch
+import torch.distributed as dist
+from torch import nn
+from torch.nn import functional as F
+
+from .attention import configure_cuda_sdpa_for_groot
+from .configuration import Gr00tN1d7CoreConfig
+from .embodiment_mlp import CategorySpecificMLP, MultiEmbodimentActionEncoder
+from .qwen3_backbone import Qwen3Backbone
+
+
+def _diffusion_modules():
+    try:
+        from .dit import AlternateVLDiT, DiT, SelfAttentionTransformer
+    except ImportError as exc:
+        raise ImportError(
+            "Install the GR00T requirements, including diffusers>=0.30,<0.36."
+        ) from exc
+    return AlternateVLDiT, DiT, SelfAttentionTransformer
+
+
+def _noise(shape, device, dtype, rng):
+    return torch.randn(shape, device=rng.device if rng else device, dtype=dtype, generator=rng).to(
+        device
+    )
+
+
+def _embodiment(action_input):
+    # The codec knows the shared projector index before moving tensors to the device.
+    index = action_input.get("embodiment_index")
+    return action_input["embodiment_id"] if index is None else index
+
+
+class Gr00tN1d7ActionHead(nn.Module):
+    """Action head component for flow matching diffusion policy."""
+
+    supports_gradient_checkpointing = True
+
+    def __init__(self, config: Gr00tN1d7CoreConfig, *, denoiser=None, attention_backend="sdpa"):
+        super().__init__()
+        configure_cuda_sdpa_for_groot()
+        self.config = config
+        self.hidden_size = config.hidden_size
+        self.input_embedding_dim = config.input_embedding_dim
+
+        if denoiser is None:
+            alternate, standard, _ = _diffusion_modules()
+            kwargs = dict(
+                config.diffusion_model_cfg, cross_attention_dim=config.backbone_embedding_dim
+            )
+            if config.use_alternate_vl_dit:
+                denoiser = alternate(
+                    **kwargs, attend_text_every_n_blocks=config.attend_text_every_n_blocks
+                )
+            else:
+                denoiser = standard(**kwargs)
+        self.model = denoiser
+        self.action_dim = config.max_action_dim
+        self.action_horizon = config.action_horizon
+        self.num_inference_timesteps = config.num_inference_timesteps
+
+        self.state_encoder = CategorySpecificMLP(
+            num_categories=config.max_num_embodiments,
+            input_dim=config.max_state_dim * config.state_history_length,
+            hidden_dim=self.hidden_size,
+            output_dim=self.input_embedding_dim,
+        )
+        self.action_encoder = MultiEmbodimentActionEncoder(
+            action_dim=self.action_dim,
+            hidden_size=self.input_embedding_dim,
+            num_embodiments=config.max_num_embodiments,
+        )
+        self.action_decoder = CategorySpecificMLP(
+            num_categories=config.max_num_embodiments,
+            input_dim=self.hidden_size,
+            hidden_dim=self.hidden_size,
+            output_dim=self.action_dim,
+        )
+
+        self.vlln = (
+            nn.LayerNorm(config.backbone_embedding_dim) if config.use_vlln else nn.Identity()
+        )
+
+        vl_self_attention_cfg = getattr(config, "vl_self_attention_cfg", None)
+        if vl_self_attention_cfg and vl_self_attention_cfg.get("num_layers", 0) > 0:
+            _, _, attention_cls = _diffusion_modules()
+            self.vl_self_attention = attention_cls(**vl_self_attention_cfg)
+        else:
+            self.vl_self_attention = nn.Identity()
+
+        if config.add_pos_embed:
+            self.position_embedding = nn.Embedding(config.max_seq_len, self.input_embedding_dim)
+            nn.init.normal_(self.position_embedding.weight, mean=0.0, std=0.02)
+
+        # State dropout parameters
+        self.state_dropout_prob = config.state_dropout_prob
+
+        for block in self.modules():
+            if hasattr(block, "force_math_sdpa"):
+                block.force_math_sdpa = attention_backend == "eager"
+        self.num_timestep_buckets = config.num_timestep_buckets
+        self.set_trainable_parameters(
+            config.tune_projector, config.tune_diffusion_model, config.tune_vlln
+        )
+
+    def set_trainable_parameters(
+        self, tune_projector: bool, tune_diffusion_model: bool, tune_vlln: bool
+    ):
+        self.tune_projector = tune_projector
+        self.tune_diffusion_model = tune_diffusion_model
+        self.tune_vlln = tune_vlln
+        for p in self.parameters():
+            p.requires_grad = True
+        if not tune_projector:
+            self.state_encoder.requires_grad_(False)
+            self.action_encoder.requires_grad_(False)
+            self.action_decoder.requires_grad_(False)
+            if self.config.add_pos_embed:
+                self.position_embedding.requires_grad_(False)
+        if not tune_diffusion_model:
+            self.model.requires_grad_(False)
+        if not tune_vlln:
+            self.vlln.requires_grad_(False)
+            self.vl_self_attention.requires_grad_(False)
+
+    def set_frozen_modules_to_eval_mode(self):
+        """
+        Huggingface will call model.train() at each training_step. To ensure
+        the expected behaviors for modules like dropout, batchnorm, etc., we
+        need to call model.eval() for the frozen modules.
+        """
+        if self.training:
+            if not self.tune_projector:
+                self.state_encoder.eval()
+                self.action_encoder.eval()
+                self.action_decoder.eval()
+                if self.config.add_pos_embed:
+                    self.position_embedding.eval()
+            if not self.tune_diffusion_model:
+                self.model.eval()
+            if not self.tune_vlln:
+                self.vlln.eval()
+                self.vl_self_attention.eval()
+
+    def sample_time(self, batch_size, *, device, dtype, rng=None):
+        sample_device = rng.device if rng else device
+
+        def gamma(concentration):
+            shape = torch.full(
+                (batch_size,), concentration, device=sample_device, dtype=torch.float32
+            )
+            return torch._standard_gamma(shape, generator=rng)
+
+        x, y = gamma(self.config.noise_beta_alpha), gamma(self.config.noise_beta_beta)
+        return ((1 - x / (x + y)) * self.config.noise_s).to(device=device, dtype=dtype)
+
+    def process_backbone_output(self, backbone_output):
+        features = self.vlln(backbone_output["backbone_features"])
+        if not isinstance(self.vl_self_attention, nn.Identity):
+            features = self.vl_self_attention(
+                features, attention_mask=backbone_output["backbone_attention_mask"]
+            )
+        return {**backbone_output, "backbone_features": features}
+
+    def encode_features(self, backbone_output, action_input):
+        self.set_frozen_modules_to_eval_mode()
+        processed = self.process_backbone_output(backbone_output)
+        state = action_input["state"]
+        if state.shape[1:] != (self.config.state_history_length, self.config.max_state_dim):
+            raise ValueError(f"Unexpected GR00T state history shape {tuple(state.shape)}")
+        features = self.state_encoder(state.flatten(1).unsqueeze(1), _embodiment(action_input))
+        return dict(
+            backbone_output=backbone_output,
+            backbone_features=processed["backbone_features"],
+            state_features=features,
+        )
+
+    def _velocity(
+        self,
+        actions,
+        timesteps,
+        embodiment_id,
+        backbone_features,
+        state_features,
+        backbone_output,
+        *,
+        sa_attention_mask=None,
+    ):
+        features = self.action_encoder(actions, timesteps, embodiment_id)
+        if self.config.add_pos_embed:
+            positions = torch.arange(features.shape[1], device=features.device)
+            features = features + self.position_embedding(positions)
+        mask = backbone_output["backbone_attention_mask"]
+        kwargs = {}
+        if self.config.use_alternate_vl_dit:
+            kwargs.update(image_mask=backbone_output["image_mask"], backbone_attention_mask=mask)
+        out = self.model(
+            hidden_states=torch.cat([state_features, features], dim=1),
+            encoder_hidden_states=backbone_features,
+            timestep=timesteps,
+            encoder_attention_mask=mask,
+            attention_mask=sa_attention_mask,
+            **kwargs,
+        )
+        return self.action_decoder(out[:, -actions.shape[1] :], embodiment_id)
+
+    def compute_loss(self, backbone_output, action_input, *, rng=None):
+        """Use rng for flow noise, Beta time and state dropout. Module dropout uses global RNG."""
+        features = self.encode_features(backbone_output, action_input)
+        actions = action_input["action"]
+        mask = action_input["action_mask"]
+        if mask.shape != actions.shape:
+            raise ValueError(
+                f"action_mask shape {tuple(mask.shape)} must match actions {tuple(actions.shape)}"
+            )
+        masked_actions = actions * mask.to(actions.dtype)
+        sa_mask = torch.cat(
+            (
+                torch.ones((len(actions), 1), dtype=torch.bool, device=actions.device),
+                mask.bool().any(dim=-1),
+            ),
+            dim=1,
+        )
+        if self.training and self.state_dropout_prob:
+            keep = (
+                torch.rand(
+                    (len(actions), 1, 1),
+                    device=rng.device if rng else actions.device,
+                    generator=rng,
+                )
+                >= self.state_dropout_prob
+            )
+            features["state_features"] = features["state_features"] * keep.to(actions.device)
+        noise = _noise(actions.shape, actions.device, actions.dtype, rng)
+        t = self.sample_time(len(actions), device=actions.device, dtype=torch.float32, rng=rng)
+        t = t[:, None, None]
+        # Compute bucket indices in FP32: BF16 can round noise_s to one.
+        noisy_trajectory = ((1 - t) * noise + t * masked_actions).to(actions.dtype)
+        velocity = masked_actions - noise
+        timesteps = (t[:, 0, 0] * self.num_timestep_buckets).long()
+        pred = self._velocity(
+            noisy_trajectory,
+            timesteps,
+            _embodiment(action_input),
+            sa_attention_mask=sa_mask,
+            **features,
+        )
+        if mask.shape != pred.shape:
+            raise ValueError(
+                f"action_mask shape {tuple(mask.shape)} must match prediction {tuple(pred.shape)}"
+            )
+        action_loss = F.mse_loss(pred.float(), velocity.float(), reduction="none") * mask
+        total, count = action_loss.sum(), mask.float().sum()
+        if self.training and dist.is_initialized():
+            # DDP and FSDP average gradients across ranks. Weight each valid action element equally.
+            totals = torch.stack((total.detach(), count.detach()))
+            dist.all_reduce(totals)
+            denominator = totals[1] + 1e-6
+            local = total * (dist.get_world_size() / denominator)
+            loss = totals[0] / denominator + (local - local.detach())
+        else:
+            loss = total / (count + 1e-6)
+        return dict(
+            loss=loss,
+            action_loss=action_loss,
+            action_mask=mask,
+            state_features=features["state_features"],
+            backbone_features=features["backbone_features"],
+        )
+
+    def forward(self, backbone_output, action_input, *, rng=None):
+        return self.compute_loss(backbone_output, action_input, rng=rng)
+
+    def sample_actions_with_features(
+        self,
+        backbone_features,
+        state_features,
+        embodiment_id,
+        backbone_output,
+        action_input=None,
+        *,
+        num_steps=None,
+        noise=None,
+        rng=None,
+        options=None,
+    ):
+        steps = self.num_inference_timesteps if num_steps is None else num_steps
+        if type(steps) is not int or steps < 1:
+            raise ValueError(f"num_steps must be a positive integer, got {steps!r}")
+        shape = (len(state_features), self.action_horizon, self.action_dim)
+        device, dtype = state_features.device, state_features.dtype
+        actions = _noise(shape, device, dtype, rng) if noise is None else noise.to(device, dtype)
+        if actions.shape != shape:
+            raise ValueError(f"Expected noise shape {shape}, got {tuple(actions.shape)}")
+        vel_strength = (options or {}).get("vel_strength", 1.0)
+        for step in range(steps):
+            t = int((step / float(steps)) * self.num_timestep_buckets)
+            times = torch.full((shape[0],), t, device=device, dtype=torch.long)
+            pred = self._velocity(
+                actions, times, embodiment_id, backbone_features, state_features, backbone_output
+            )
+            actions = actions + (1.0 / steps) * pred * vel_strength
+        return dict(
+            action_pred=actions, backbone_features=backbone_features, state_features=state_features
+        )
+
+    def sample_actions(self, backbone_output, action_input, **kwargs):
+        return self.sample_actions_with_features(
+            **self.encode_features(backbone_output, action_input),
+            embodiment_id=_embodiment(action_input),
+            action_input=action_input,
+            **kwargs,
+        )
+
+
+class Gr00tN1d7Core(nn.Module):
+    """Native GR00T backbone and flow-matching action head."""
+
+    def __init__(
+        self,
+        config: Gr00tN1d7CoreConfig,
+        *,
+        backbone=None,
+        backbone_config=None,
+        backbone_path=None,
+        local_files_only=True,
+        attention_backend="sdpa",
+        denoiser=None,
+    ):
+        super().__init__()
+        self.config = config
+        self.backbone = (
+            backbone
+            if backbone is not None
+            else Qwen3Backbone(
+                backbone_path or config.model_name,
+                backbone_config=backbone_config,
+                local_files_only=local_files_only,
+                select_layer=config.select_layer,
+                attention_backend=attention_backend,
+                tune_llm=config.tune_llm,
+                tune_visual=config.tune_visual,
+                tune_top_llm_layers=config.tune_top_llm_layers,
+            )
+        )
+        self.action_head = Gr00tN1d7ActionHead(
+            config, denoiser=denoiser, attention_backend=attention_backend
+        )
+
+    def encode_features(self, vl_input, action_input):
+        return self.action_head.encode_features(self.backbone(vl_input), action_input)
+
+    def compute_loss(self, vl_input, action_input, *, rng=None, backbone_output=None):
+        if backbone_output is None:
+            backbone_output = self.backbone(vl_input)
+        return self.action_head(backbone_output, action_input, rng=rng)
+
+    def forward(self, vl_input, action_input, *, rng=None):
+        return self.compute_loss(vl_input, action_input, rng=rng)
+
+    def sample_actions(self, vl_input, action_input, **kwargs):
+        return self.action_head.sample_actions(self.backbone(vl_input), action_input, **kwargs)
+
+    def sample_actions_with_features(self, *args, **kwargs):
+        return self.action_head.sample_actions_with_features(*args, **kwargs)
+
+    def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+        enable = getattr(self.backbone, "gradient_checkpointing_enable", None)
+        if enable:
+            enable(gradient_checkpointing_kwargs)
+        for module in (self.action_head.model, self.action_head.vl_self_attention):
+            if hasattr(module, "gradient_checkpointing"):
+                module.gradient_checkpointing = True
+                module.gradient_checkpointing_kwargs = {
+                    "use_reentrant": False,
+                    **(gradient_checkpointing_kwargs or {}),
+                }
+
+    def gradient_checkpointing_disable(self):
+        disable = getattr(self.backbone, "gradient_checkpointing_disable", None)
+        if disable:
+            disable()
+        for module in (self.action_head.model, self.action_head.vl_self_attention):
+            if hasattr(module, "gradient_checkpointing"):
+                module.gradient_checkpointing = False

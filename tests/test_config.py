@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import os
 import tempfile
 import unittest
@@ -7,8 +8,16 @@ from pathlib import Path
 from unittest import mock
 
 from dobot_nexus.core.config import (
-    Config, load_config, parse_override, resolve_autocast, resolve_training_runtime,
-    save_config, validate_config,
+    Config,
+    clone_config,
+    is_template_default,
+    load_config,
+    parse_override,
+    resolve_autocast,
+    resolve_training_runtime,
+    save_config,
+    to_plain_dict,
+    validate_config,
 )
 
 
@@ -53,7 +62,9 @@ class ConfigTest(unittest.TestCase):
                                         (2, "accelerate", False), (2, "accelerate", True)):
             config = {"runtime": {"launcher": launcher, "fsdp": {"enabled": enabled}}}
             with self.subTest(config=config):
-                self.assertEqual(resolve_training_runtime(config, world_size=count), config["runtime"])
+                self.assertEqual(
+                    resolve_training_runtime(config, world_size=count), config["runtime"]
+                )
         self.assertEqual(resolve_training_runtime({}, world_size=1), {})
         config = {"runtime": {"launcher": "auto", "fsdp": {"enabled": False}}}
         resolved = resolve_training_runtime(config, world_size=2)
@@ -85,7 +96,7 @@ class ConfigTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "WORLD_SIZE"):
                 resolve_training_runtime({})
 
-    def test_dimensions_can_only_be_omitted_for_artifact_inference(self):
+    def test_dimensions_can_be_omitted_for_artifact_inference(self):
         config = {"schema_version": 1, "task": "infer", "model": {
             "target": "tests.fakes:DummyVLAModule", "artifact": "unused", "state_dim": None,
         }}
@@ -103,6 +114,218 @@ class ConfigTest(unittest.TestCase):
         config["model"]["artifact"] = "unused"
         with self.assertRaisesRegex(ValueError, "state_dim"):
             validate_config(config)
+
+    def test_null_training_dimensions_require_an_existing_artifact(self):
+        template = Path(__file__).resolve().parents[1] / "examples/configs/train/pi05.yaml"
+        fields = ("state_dim", "action_dim", "action_horizon")
+        null_dims = [f"model.{field}=null" for field in fields]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            weights = root / "deployment/pytorch/full_weights.pt"
+            weights.parent.mkdir(parents=True)
+            weights.touch()
+            for path in (root, weights):
+                with self.assertRaisesRegex(ValueError, "state_dim"):
+                    load_config(template, [f"model.checkpoint={path}", *null_dims])
+            for marker in (root / "manifest.yaml", root / "deployment/groot_config.json"):
+                marker.touch()
+                for path in (root, weights):
+                    cfg = load_config(template, [f"model.checkpoint={path}", *null_dims])
+                    self.assertIsNone(cfg.model.action_horizon)
+                marker.unlink()
+
+    def test_template_provenance_survives_copy_and_stays_out_of_serialization(self):
+        from types import MappingProxyType
+
+        from dobot_nexus.core.artifacts import resume_fingerprint
+
+        template = Path(__file__).resolve().parents[1] / "examples/configs/train/groot.yaml"
+        original = load_config(template)
+        self.assertFalse(is_template_default(original.model, "precision"))
+        pi05 = load_config(template.with_name("pi05.yaml"))
+        self.assertFalse(is_template_default(pi05.model, "action_horizon"))
+        explicit = load_config(template, [f"model.action_horizon={original.model.action_horizon}"])
+        self.assertEqual(original, explicit)
+        self.assertEqual(to_plain_dict(original), to_plain_dict(explicit))
+        self.assertEqual(resume_fingerprint(original), resume_fingerprint(explicit))
+        self.assertTrue(is_template_default(original.model, "action_horizon"))
+        self.assertFalse(is_template_default(explicit.model, "action_horizon"))
+        self.assertTrue(is_template_default(explicit.model, "state_dim"))
+        for cloned in (
+            clone_config(original), copy.deepcopy(original),
+            clone_config(MappingProxyType(dict(original))),
+        ):
+            self.assertTrue(is_template_default(cloned.model, "action_horizon"))
+            cloned.model.update(action_horizon=original.model.action_horizon)
+            self.assertFalse(is_template_default(cloned.model, "action_horizon"))
+            self.assertTrue(is_template_default(cloned.model, "action_dim"))
+            cloned.model.image_size.reverse()
+            self.assertFalse(is_template_default(cloned.model, "image_size"))
+        self.assertTrue(is_template_default(original.model, "action_horizon"))
+        self.assertTrue(is_template_default(original.model, "image_size"))
+        self.assertFalse(is_template_default(dict(original.model), "action_horizon"))
+        with tempfile.TemporaryDirectory() as directory:
+            saved, second = (Path(directory) / name for name in ("saved.yaml", "explicit.yaml"))
+            save_config(original, saved)
+            save_config(explicit, second)
+            self.assertEqual(saved.read_bytes(), second.read_bytes())
+            self.assertFalse(is_template_default(load_config(saved).model, "action_horizon"))
+
+    def test_modified_values_in_shipped_template_are_explicit(self):
+        template = Path(__file__).resolve().parents[1] / "examples/configs/train/groot.yaml"
+        with tempfile.TemporaryDirectory() as directory:
+            edited = (Path(directory) / "groot.yaml").resolve()
+            config = load_config(template)
+            config.model.action_horizon = 32
+            config.data.transforms.action.type = "delta"
+            save_config(config, edited)
+            with mock.patch("dobot_nexus.core.config._PACKAGED_GROOT_TRAIN_TEMPLATE", edited):
+                reloaded = load_config(edited)
+            self.assertTrue(is_template_default(reloaded.model, "action_dim"))
+            self.assertFalse(is_template_default(reloaded.model, "action_horizon"))
+            self.assertFalse(is_template_default(reloaded.data.transforms.action, "type"))
+
+    def test_packaged_training_template_and_checkout_recognition(self):
+        from dobot_nexus.models.groot import train_template_path
+
+        example = Path("examples/configs/train/groot.yaml")
+        shipped = (Path(__file__).resolve().parents[1] / example).read_bytes()
+        self.assertEqual(train_template_path().read_bytes(), shipped)
+        short = load_config("groot", expected_task="train")
+        self.assertEqual(Path(short.exp.config_path), train_template_path())
+        self.assertTrue(is_template_default(short, "model", "action_horizon"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            checkout = root / "checkout" / example
+            checkout.parent.mkdir(parents=True)
+            for path in (checkout, root / "groot.yaml", checkout.with_name("custom.yaml")):
+                with self.subTest(path=path):
+                    path.write_bytes(shipped)
+                    cfg = load_config(path, expected_task="train")
+                    self.assertEqual(is_template_default(cfg, "model", "action_horizon"),
+                                     path == checkout)
+            checkout.write_bytes(shipped.replace(b"action_horizon: 40", b"action_horizon: 32"))
+            edited = load_config(checkout, expected_task="train")
+            self.assertEqual(edited.model.action_horizon, 32)
+            self.assertFalse(is_template_default(edited, "model", "action_horizon"))
+
+            # An existing file named groot still resolves as an ordinary user config.
+            (root / "groot").write_bytes(shipped)
+            previous = Path.cwd()
+            try:
+                os.chdir(root)
+                local = load_config("groot", expected_task="train")
+                self.assertEqual(Path(local.exp.config_path), root / "groot")
+                self.assertFalse(is_template_default(local, "model", "action_horizon"))
+            finally:
+                os.chdir(previous)
+
+    def test_mapping_unions_preserve_untouched_fields_and_mark_replacements_explicit(self):
+        from types import MappingProxyType
+
+        cfg = load_config("groot", expected_task="train")
+        other = clone_config(cfg)
+        updated = cfg.model | MappingProxyType({"precision": "fp32"})
+        self.assertIsInstance(updated, Config)
+        self.assertTrue(is_template_default(updated, "action_horizon"))
+        self.assertEqual(updated.precision, "fp32")
+        self.assertEqual(cfg.model.precision, "bf16")
+
+        overlay = Config({"model": other.model})
+        for merged in (cfg | {"model": other.model}, {"model": other.model} | cfg,
+                       cfg | overlay, overlay | cfg, cfg | {"model": cfg.model}):
+            self.assertIsInstance(merged, Config)
+            self.assertFalse(is_template_default(merged.model, "action_horizon"))
+            self.assertFalse(is_template_default(clone_config(merged), "model", "action_horizon"))
+        self.assertTrue(is_template_default(other.model, "action_horizon"))
+        self.assertTrue(is_template_default(cfg.model, "action_horizon"))
+
+        left = cfg | {"exp": {"seed": 7}}
+        right = {"exp": {"seed": 7}} | cfg
+        for merged in (left, right, Config() | cfg, clone_config(Config() | cfg),
+                       Config({"exp": Config(seed=7)}) | cfg):
+            self.assertIsInstance(merged, Config)
+            self.assertTrue(is_template_default(merged, "model", "action_horizon"))
+        self.assertEqual(left["exp"]["seed"], 7)
+        self.assertEqual(right.exp, cfg.exp)
+        self.assertEqual(list(right), list({"exp": None, **dict(cfg)}))
+        self.assertIs(cfg.__or__(42), NotImplemented)
+        self.assertIs(cfg.__ror__(42), NotImplemented)
+
+    def test_reflected_union_preserves_key_types_and_detaches_explicit_template_fields(self):
+        keys = {1: "integer", "1": "string"}
+        self.assertEqual(list((keys | Config()).items()), list(keys.items()))
+        model = load_config("groot", expected_task="train").model
+        left = {"nested": {1: model, "1": "string"}}
+        merged = left | Config()
+        self.assertEqual(list(merged["nested"]), [1, "1"])
+        self.assertFalse(is_template_default(merged["nested"][1], "action_horizon"))
+        self.assertTrue(is_template_default(model, "action_horizon"))
+
+    def test_right_only_template_list_registers_the_union_as_an_owner(self):
+        model = load_config("groot", expected_task="train").model
+        merged = Config() | model
+        self.assertTrue(is_template_default(merged, "image_size"))
+        self.assertIs(merged.image_size, model.image_size)
+        model.image_size[0] = 16
+        self.assertFalse(is_template_default(merged, "image_size"))
+
+    def test_config_mutations_invalidate_only_written_fields(self):
+        template = Path(__file__).resolve().parents[1] / "examples/configs/train/groot.yaml"
+        model = load_config(template).model
+        model.setdefault("action_horizon", 1)
+        self.assertTrue(is_template_default(model, "action_horizon"))
+        model["action_horizon"] = model.action_horizon
+        self.assertFalse(is_template_default(model, "action_horizon"))
+        dim = model.pop("action_dim")
+        self.assertFalse(is_template_default(model, "action_dim"))
+        model.setdefault("action_dim", dim)
+        self.assertFalse(is_template_default(model, "action_dim"))
+        del model["state_dim"]
+        self.assertFalse(is_template_default(model, "state_dim"))
+        model |= {"image_size": model.image_size}
+        self.assertFalse(is_template_default(model, "image_size"))
+        model.clear()
+        self.assertFalse(is_template_default(model, "name"))
+
+    def test_template_lists_across_shallow_copy_and_worker_pickle(self):
+        import pickle
+
+        template = Path(__file__).resolve().parents[1] / "examples/configs/train/groot.yaml"
+        config = load_config(template)
+        worker = pickle.loads(pickle.dumps(config))
+        alias = copy.copy(worker.model)
+        shallow = worker.model.copy()
+        self.assertTrue(is_template_default(worker.model, "image_size"))
+        self.assertTrue(is_template_default(alias, "image_size"))
+        alias.image_size[0] = 128
+        self.assertFalse(is_template_default(worker.model, "image_size"))
+        self.assertFalse(is_template_default(alias, "image_size"))
+        self.assertFalse(is_template_default(shallow, "image_size"))
+        self.assertEqual(worker.model.image_size[0], 128)
+        self.assertTrue(is_template_default(config.model, "image_size"))
+
+    def test_failed_template_list_writes_track_only_actual_changes(self):
+        template = Path(__file__).resolve().parents[1] / "examples/configs/train/groot.yaml"
+        model = load_config(template).model
+        alias = model.copy()
+        with self.assertRaises(ValueError):
+            model.image_size.remove(-1)
+        with self.assertRaises(IndexError):
+            model.image_size.pop(99)
+        self.assertTrue(is_template_default(model, "image_size"))
+        self.assertTrue(is_template_default(alias, "image_size"))
+
+        def partial_values():
+            yield 32
+            raise ValueError("partial write")
+
+        with self.assertRaisesRegex(ValueError, "partial write"):
+            model.image_size.extend(partial_values())
+        self.assertEqual(model.image_size, [256, 256, 32])
+        self.assertFalse(is_template_default(model, "image_size"))
+        self.assertFalse(is_template_default(alias, "image_size"))
 
     def test_scalar_overrides(self):
         self.assertIs(parse_override("true"), True)

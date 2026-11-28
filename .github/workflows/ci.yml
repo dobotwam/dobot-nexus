@@ -46,3 +46,25 @@ jobs:
           python scripts/env/check_model_env.py --model pi05 --extra serve --extra websocket
           python scripts/check_wheel.py
           python -m unittest tests.test_inline_source.InlineSourceTest.test_metadata_order_does_not_cross_episodes_or_decode_future_images
+
+  groot-cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: |
+            requirements-ci.txt
+            src/dobot_nexus/models/groot/requirements.txt
+      - name: Install native GR00T CPU dependencies
+        run: |
+          python -m pip install -c requirements-ci.txt torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -c requirements-ci.txt -e . transformers==4.57.3 tokenizers==0.22.2 'diffusers>=0.30,<0.36' Pillow pyarrow safetensors einops
+          python -m pip check
+      - name: Test native GR00T contracts
+        env:
+          NEXUS_REQUIRE_GROOT_DEPS: '1'
+        run: python -m unittest tests/models/groot/test_groot_bc.py -v

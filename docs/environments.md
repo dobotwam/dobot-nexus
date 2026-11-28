@@ -21,6 +21,7 @@
 |---|---|---|---|
 | Pi0.5 BC / RECAP policy / Memory | `.venvs/pi05` | 本地 `models/pi05/torch_core/`，Torch 训练/部署 | `datasets`、`lerobot>=0.3,<0.5`、`sentencepiece`、`einops` |
 | Pi0 | `.venvs/pi0` | 独立 `models/pi0/training/vendor/rlinf_core/` | 同类数据依赖，独立维护算子 |
+| GR00T-N1.7 (`groot`) | `.venvs/groot` | 本地 `models/groot/torch_core/`，Qwen3-VL + AlternateVLDiT | `transformers==4.57.3`、`tokenizers==0.22.2`、`diffusers`、`lerobot>=0.3,<0.5` |
 
 禁止把模型专属依赖移入公共 requirements。`pip install -e .` 只安装最小 Nexus 包，
 不等于准备好了完整训练环境；从源码训练优先使用环境脚本。

@@ -24,7 +24,7 @@ from dobot_nexus.core.contracts import (
     RTCGuidanceOptions,
     SamplingOptions,
 )
-from dobot_nexus.core.import_utils import build_model
+from dobot_nexus.core.import_utils import build_model, import_from_string
 from dobot_nexus.modules.rtc import (
     InferRTCConfig,
     blend_action_chunks,
@@ -147,6 +147,12 @@ class InferencePolicy:
                 self.config.model[key] = trained
             restored_config = clone_config(training_config)
             if "data" in restored_config:
+                requested = self.config.get("data")
+                if requested:
+                    target = import_from_string(training_config.model.target)
+                    validate = getattr(target, "validate_artifact_data_overrides", None)
+                    if validate is not None:
+                        validate(requested, restored_config.data)
                 self.config.data = restored_config.data
             if "backend" in restored_config.model:
                 self.config.model.backend = restored_config.model.backend

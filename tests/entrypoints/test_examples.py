@@ -17,6 +17,7 @@ TRAIN_CONFIGS = EXAMPLES / "configs" / "train"
 INFER_CONFIGS = EXAMPLES / "configs" / "infer"
 RECIPES = EXAMPLES / "recipes"
 BC_CONFIGS = {
+    "groot": TRAIN_CONFIGS / "groot.yaml",
     "pi0": TRAIN_CONFIGS / "pi0.yaml",
     "pi05": TRAIN_CONFIGS / "pi05.yaml",
 }
@@ -43,7 +44,8 @@ class UserExamplesTest(unittest.TestCase):
                 "import json, os, sys\n"
                 "if sys.argv[1] == '-c':\n"
                 "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
-                "print(json.dumps({'python': sys.argv[0], 'cwd': os.getcwd(), 'args': sys.argv[1:]}))\n"
+                "print(json.dumps({'python': sys.argv[0], 'cwd': os.getcwd(), "
+                "'args': sys.argv[1:]}))\n"
             )
             probe.chmod(0o755)
             executable = caller / ".venv/bin/python"
@@ -56,7 +58,8 @@ class UserExamplesTest(unittest.TestCase):
                  ["-m", "dobot_nexus.cli.main", "train"]),
                 ("train.sh", ["--config", str(BC_CONFIGS["pi05"]), "--gpus", "0,1"],
                  ["-m", "torch.distributed.run"]),
-                ("infer.sh", ["--model", "pi05", "--artifact", "artifact", "--input", "observation.npz"],
+                ("infer.sh", ["--model", "pi05", "--artifact", "artifact",
+                              "--input", "observation.npz"],
                  ["-m", "dobot_nexus.cli.main", "infer"]),
                 ("infer.sh", ["--model", "pi05", "--artifact", "artifact", "--serve"],
                  ["-m", "dobot_nexus.cli.main", "serve"]),
@@ -110,7 +113,7 @@ class UserExamplesTest(unittest.TestCase):
                 "    'devices': os.environ['CUDA_VISIBLE_DEVICES']}))\n"
             )
             probe.chmod(0o755)
-            for model in ("pi0", "pi05"):
+            for model in BC_CONFIGS:
                 for launcher in ("auto", "local", "accelerate"):
                     with self.subTest(model=model, launcher=launcher):
                         result = subprocess.run(
@@ -130,7 +133,7 @@ class UserExamplesTest(unittest.TestCase):
                         self.assertIn(f"launcher={expected} fsdp=false", result.stderr)
 
     def test_same_training_template_selects_single_or_multiple_gpu_runtime(self):
-        for model in ("pi0", "pi05"):
+        for model in BC_CONFIGS:
             for gpus, launcher, fsdp in (("0", "local", "false"),
                                          ("0,1", "accelerate", "true")):
                 with self.subTest(model=model, gpus=gpus):
@@ -161,6 +164,7 @@ class UserExamplesTest(unittest.TestCase):
             subprocess.run(["bash", "-n", str(script)], check=True)
 
         expected_configs = {
+            "groot.yaml",
             "pi0.yaml",
             "pi0_recap.yaml",
             "pi0_memory.yaml",
@@ -264,7 +268,7 @@ class UserExamplesTest(unittest.TestCase):
             checkpoint = root / "checkpoint"
             dataset.mkdir()
             checkpoint.mkdir()
-            for model in ("pi0", "pi05"):
+            for model in BC_CONFIGS:
                 with self.subTest(model=model):
                     result = subprocess.run(
                         [
@@ -337,7 +341,7 @@ class UserExamplesTest(unittest.TestCase):
             artifact.mkdir()
             observation.touch()
 
-            for model in ("pi05", "pi0"):
+            for model in BC_CONFIGS:
                 with self.subTest(model=model):
                     command = [
                         str(EXAMPLES / "infer.sh"),

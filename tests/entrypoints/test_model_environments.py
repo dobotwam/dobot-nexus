@@ -22,10 +22,13 @@ class ModelEnvironmentTest(unittest.TestCase):
             with self.subTest(model=model):
                 content = (MODEL_ROOT / model / "requirements.txt").read_text()
                 self.assertIn("-r ../../../../requirements.txt", content)
-                self.assertNotIn("transformers", content)
-                if model in {"pi0", "pi05"}:
-                    self.assertIn("datasets", content)
-                    self.assertIn("lerobot", content)
+                for pin in ("transformers==4.57.3", "tokenizers==0.22.2"):
+                    self.assertEqual(pin in content, model == "groot")
+                if model != "groot":
+                    self.assertNotIn("transformers", content)
+                    self.assertNotIn("tokenizers", content)
+                self.assertIn("datasets", content)
+                self.assertIn("lerobot", content)
 
     def test_creator_plans_all_models_and_extras_without_changing_files(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -127,7 +130,7 @@ class ModelEnvironmentTest(unittest.TestCase):
                 self.assertNotIn("fastapi", names)
                 self.assertNotIn("jax", names)
                 self.assertNotIn("openpi", names)
-                self.assertEqual("transformers" in names, False)
+                self.assertEqual("transformers" in names, model == "groot")
 
     def test_checker_reports_pip_import_and_version_failures_together(self):
         def import_module(name):
@@ -136,7 +139,7 @@ class ModelEnvironmentTest(unittest.TestCase):
 
         with (
             mock.patch.object(
-                sys, "argv", ["check_model_env.py", "--model", "pi05", "--extra", "serve"]
+                sys, "argv", ["check_model_env.py", "--model", "groot", "--extra", "serve"]
             ),
             mock.patch.object(
                 check_model_env.subprocess,
@@ -153,6 +156,8 @@ class ModelEnvironmentTest(unittest.TestCase):
         errors = stderr.getvalue()
         self.assertIn("pip check: dependency conflict", errors)
         self.assertIn("cannot import fastapi", errors)
+        self.assertIn("transformers must be 4.57.3, got 0.0", errors)
+        self.assertIn("tokenizers must be 0.22.2, got 0.0", errors)
 
 
 if __name__ == "__main__":

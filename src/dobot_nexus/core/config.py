@@ -4,6 +4,7 @@ import ast
 import copy
 import os
 import re
+import weakref
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -11,10 +12,81 @@ from typing import Any
 import yaml
 
 _ENV_PATTERN = re.compile(r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)(?:,([^}]*))?\}")
+_PACKAGE_DIR = Path(__file__).resolve().parents[1]
+_PACKAGED_GROOT_TRAIN_TEMPLATE = _PACKAGE_DIR / "models/groot/templates/train.yaml"
+_CHECKOUT_GROOT_TRAIN_TEMPLATE = (
+    (_PACKAGE_DIR.parents[1] / "examples/configs/train/groot.yaml").resolve()
+    if _PACKAGE_DIR.parent.name == "src" else None
+)
+_GROOT_STOCK_DEFAULTS = {
+    "model": {"state_dim": 14, "action_dim": 14, "action_horizon": 40, "image_size": [256, 256]},
+    "data.transforms.action": {"type": "absolute"},
+}
+
+
+def _list_write(method):
+    def write(items, *args, **kwargs):
+        if not items.owners:
+            return method(items, *args, **kwargs)
+        before = list(items)
+        succeeded = False
+        try:
+            result = method(items, *args, **kwargs)
+            succeeded = True
+            return result
+        finally:
+            # An iterator passed to extend (or a sort comparison) can fail mid-write.
+            if succeeded or items != before:
+                for ref, key in items.owners:
+                    keys = ref()
+                    if keys is not None:
+                        keys.discard(key)
+                items.owners.clear()
+
+    return write
+
+
+class _TemplateList(list):
+    """An in-place edit to a template list is an explicit write to its field."""
+
+    def __init__(self, values):
+        super().__init__(values)
+        self.owners = []
+
+    def __reduce__(self):
+        # The copied or unpickled Config registers its own keys.
+        return type(self), (list(self),)
+
+    __setitem__ = _list_write(list.__setitem__)
+    __delitem__ = _list_write(list.__delitem__)
+    __iadd__ = _list_write(list.__iadd__)
+    __imul__ = _list_write(list.__imul__)
+    append = _list_write(list.append)
+    clear = _list_write(list.clear)
+    extend = _list_write(list.extend)
+    insert = _list_write(list.insert)
+    pop = _list_write(list.pop)
+    remove = _list_write(list.remove)
+    reverse = _list_write(list.reverse)
+    sort = _list_write(list.sort)
 
 
 class Config(dict):
     """A recursively wrapped mapping with attribute access."""
+
+    def __new__(cls, *args, **kwargs):
+        # Pickle can populate a dict subclass before calling __init__.
+        instance = super().__new__(cls)
+        object.__setattr__(instance, "_template_keys", set())
+        # A whole-mapping assignment makes its subtree explicit.
+        object.__setattr__(instance, "_assigned_mappings", set())
+        return instance
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args)
+        if args and isinstance(args[0], Config):
+            self._copy_origins(args[0])
+        self.update(kwargs)
 
     def __getattr__(self, key: str) -> Any:
         try:
@@ -25,6 +97,93 @@ class Config(dict):
     def __setattr__(self, key: str, value: Any) -> None:
         self[key] = value
 
+    def _mark_template_keys(self, keys):
+        self._template_keys.update(keys)
+        for key in keys:
+            value = self[key]
+            if isinstance(value, list):
+                if not isinstance(value, _TemplateList):
+                    value = _TemplateList(value)
+                    dict.__setitem__(self, key, value)
+                value.owners.append((weakref.ref(self._template_keys), key))
+
+    def _copy_origins(self, source):
+        self._mark_template_keys(source._template_keys)
+        self._assigned_mappings.update(source._assigned_mappings)
+
+    def _forget(self, key):
+        self._template_keys.discard(key)
+        self._assigned_mappings.discard(key)
+
+    def __setitem__(self, key, value):
+        # Attribute/subscript |= writes the same updated mapping back to its parent.
+        if isinstance(value, Mapping) and key in self and self[key] is value:
+            return
+        self._set_explicit(key, value)
+
+    def _set_explicit(self, key, value):
+        if isinstance(value, Mapping) and _contains_template_defaults(value):
+            value = _wrap(value, preserve_keys=True)
+        super().__setitem__(key, value)
+        self._forget(key)
+        if isinstance(value, Mapping):
+            self._assigned_mappings.add(key)
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self._forget(key)
+
+    def pop(self, key, *default):
+        value = super().pop(key, *default)
+        self._forget(key)
+        return value
+
+    def popitem(self):
+        key, value = super().popitem()
+        self._forget(key)
+        return key, value
+
+    def clear(self):
+        super().clear()
+        self._template_keys.clear()
+        self._assigned_mappings.clear()
+
+    def update(self, *args, **kwargs):
+        for key, value in dict(*args, **kwargs).items():
+            self[key] = value
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+    def __or__(self, other):
+        if not isinstance(other, Mapping):
+            return NotImplemented
+        return _union(self, other)
+
+    def __ror__(self, other):
+        if not isinstance(other, Mapping):
+            return NotImplemented
+        return _union(other, self)
+
+    def copy(self) -> Config:
+        return type(self)(self)
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = default
+        return self[key]
+
+    def __reduce__(self):
+        # Restore values before their provenance for pickle, copy and deepcopy.
+        return type(self), (), (dict(self), self._template_keys, self._assigned_mappings)
+
+    def __setstate__(self, state):
+        values, keys, assigned = state
+        dict.update(self, values)
+        self._mark_template_keys(keys)
+        self._assigned_mappings.update(assigned)
+
     def get_path(self, path: str, default: Any = None) -> Any:
         value: Any = self
         for part in path.split("."):
@@ -34,13 +193,61 @@ class Config(dict):
         return value
 
 
-def _wrap(value: Any) -> Any:
+def _union(left: Mapping, right: Mapping) -> Config:
+    """Preserve origins of untouched Config fields and make replacements explicit."""
+    if isinstance(left, Config):
+        result = left.copy()
+    else:
+        result = Config()
+        result.update(left)
+    for key, value in right.items():
+        if key in left or not isinstance(right, Config):
+            result._set_explicit(key, value)
+        else:
+            dict.__setitem__(result, key, value)
+    if isinstance(right, Config):
+        result._mark_template_keys(right._template_keys.difference(left))
+        result._assigned_mappings.update(right._assigned_mappings.difference(left))
+    return result
+
+
+def is_template_default(mapping: Mapping, key: str, *nested: str) -> bool:
+    """Check a field's origin, including explicit subtree replacements along a nested path."""
+    for child in nested:
+        if isinstance(mapping, Config) and key in mapping._assigned_mappings:
+            return False
+        mapping = mapping.get(key)
+        if not isinstance(mapping, Mapping):
+            return False
+        key = child
+    return isinstance(mapping, Config) and key in mapping._template_keys
+
+
+def _contains_template_defaults(value: Any) -> bool:
+    if isinstance(value, Config) and value._template_keys:
+        return True
     if isinstance(value, Mapping):
-        return Config({str(key): _wrap(item) for key, item in value.items()})
-    if isinstance(value, list):
-        return [_wrap(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_wrap(item) for item in value)
+        return any(_contains_template_defaults(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_template_defaults(item) for item in value)
+    return False
+
+
+def _wrap(value: Any, *, clone: bool = False, preserve_keys: bool = False) -> Any:
+    if isinstance(value, Mapping):
+        values = {}
+        for key, item in value.items():
+            field = key if preserve_keys else str(key)
+            values[field] = _wrap(item, clone=clone, preserve_keys=preserve_keys)
+        result = Config(values)
+        if clone and isinstance(value, Config):
+            result._copy_origins(value)
+        return result
+    if isinstance(value, (list, tuple)):
+        items = [_wrap(item, clone=clone, preserve_keys=preserve_keys) for item in value]
+        return tuple(items) if isinstance(value, tuple) and not clone else items
+    if clone:
+        return str(value) if isinstance(value, Path) else copy.deepcopy(value)
     return value
 
 
@@ -70,7 +277,11 @@ def _resolve_env_string(value: str) -> str:
 
 def resolve_environment(value: Any) -> Any:
     if isinstance(value, Mapping):
-        return {key: resolve_environment(item) for key, item in value.items()}
+        resolved = {key: resolve_environment(item) for key, item in value.items()}
+        if isinstance(value, Config):
+            resolved = Config(resolved)
+            resolved._copy_origins(value)
+        return resolved
     if isinstance(value, list):
         return [resolve_environment(item) for item in value]
     if isinstance(value, str):
@@ -104,12 +315,13 @@ def apply_overrides(config: dict[str, Any], overrides: list[str] | None) -> dict
         for part in parts[:-1]:
             child = target.get(part)
             if child is None:
-                child = {}
+                child = Config() if isinstance(target, Config) else {}
                 target[part] = child
             if not isinstance(child, dict):
                 raise ValueError(f"Override path {key!r} crosses non-mapping field {part!r}.")
             target = child
-        target[parts[-1]] = parse_override(raw_value)
+        value = parse_override(raw_value)
+        target[parts[-1]] = _wrap(value) if isinstance(target, Config) else value
     return config
 
 
@@ -125,6 +337,15 @@ def resolve_autocast(config: Mapping[str, Any]) -> str:
     if isinstance(value, str) and value.lower() in {"auto", "off"}:
         return value.lower()
     raise ValueError("runtime.autocast must be 'auto' or 'off'.")
+
+
+def _is_artifact_checkpoint(checkpoint: Any) -> bool:
+    if not isinstance(checkpoint, (str, Path)) or not checkpoint:
+        return False
+    root = Path(checkpoint).expanduser()
+    if root.is_file() and root.parts[-3:] == ("deployment", "pytorch", "full_weights.pt"):
+        root = root.parents[2]
+    return (root / "manifest.yaml").is_file() or (root / "deployment/groot_config.json").is_file()
 
 
 def validate_config(config: Mapping[str, Any], expected_task: str | None = None) -> None:
@@ -146,8 +367,11 @@ def validate_config(config: Mapping[str, Any], expected_task: str | None = None)
         raise ValueError("model.target must use the 'module:object' form.")
     for key in ("state_dim", "action_dim", "action_horizon"):
         value = model.get(key)
-        if value is None and task == "infer" and model.get("artifact"):
-            continue  # Artifact loading resolves public dimensions before model construction.
+        if value is None and (
+            (task == "infer" and model.get("artifact"))
+            or (task == "train" and _is_artifact_checkpoint(model.get("checkpoint")))
+        ):
+            continue  # The Artifact supplies the public dimensions.
         if type(value) is not int or value <= 0:
             raise ValueError(f"model.{key} must be a positive integer, got {value!r}.")
     if task == "train":
@@ -185,21 +409,30 @@ def algorithm_target(config: Mapping[str, Any]) -> str | None:
     return target
 
 
-def _merge_config(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-    """Merge mappings recursively; scalars, lists and null replace the base value."""
-    result = dict(base)
-    for key, value in overlay.items():
-        if isinstance(value, dict) and isinstance(result.get(key), dict):
-            result[key] = _merge_config(result[key], value)
+def _merge_config(base: Config, overlay: dict[str, Any]) -> Config:
+    """Apply an explicit recipe to the freshly read base, preserving untouched sibling fields."""
+    for raw_key, value in overlay.items():
+        key = str(raw_key)
+        if isinstance(value, dict) and isinstance(base.get(key), Config):
+            _merge_config(base[key], value)
+            base._template_keys.discard(key)
         else:
-            result[key] = value
-    return result
+            base[key] = _wrap(value)
+    return base
+
+
+def _is_groot_stock_template(path: Path, content: bytes) -> bool:
+    if path in (_PACKAGED_GROOT_TRAIN_TEMPLATE, _CHECKOUT_GROOT_TRAIN_TEMPLATE):
+        return True
+    if path.parts[-4:] != ("examples", "configs", "train", "groot.yaml"):
+        return False
+    return content == _PACKAGED_GROOT_TRAIN_TEMPLATE.read_bytes()
 
 
 def _read_config(
     path: Path, parents: tuple[Path, ...] = (), *, allow_extends: bool = True,
     raw_bytes: bytes | None = None,
-) -> dict[str, Any]:
+) -> Config:
     if path in parents:
         chain = " -> ".join(str(item) for item in (*parents, path))
         raise ValueError(f"Circular config extends: {chain}")
@@ -215,7 +448,15 @@ def _read_config(
     if not isinstance(payload, dict):
         raise ValueError(f"Config root must be a mapping: {path}")
     if "extends" not in payload:
-        return payload
+        config = _wrap(payload)
+        if _is_groot_stock_template(path, raw_bytes):
+            for section, defaults in _GROOT_STOCK_DEFAULTS.items():
+                node = config.get_path(section)
+                if isinstance(node, Config):
+                    node._mark_template_keys(
+                        [key for key, stock in defaults.items() if node.get(key) == stock]
+                    )
+        return config
     if not allow_extends:
         raise ValueError(f"Resolved config cannot use extends: {path}")
     base = payload.pop("extends")
@@ -225,12 +466,11 @@ def _read_config(
     return _merge_config(_read_config(base_path, (*parents, path)), payload)
 
 
-def _finish_config(payload, config_path, overrides, expected_task):
-    payload = apply_overrides(payload, overrides)
-    if "extends" in payload:
+def _finish_config(config, config_path, overrides, expected_task):
+    apply_overrides(config, overrides)
+    if "extends" in config:
         raise ValueError("Declare extends in the YAML file, not as a command-line override.")
-    validate_config(payload, expected_task=expected_task)
-    config = _wrap(payload)
+    validate_config(config, expected_task=expected_task)
     config.setdefault("exp", Config())
     config.exp.setdefault("config_path", str(config_path))
     return config
@@ -255,6 +495,7 @@ def load_config(
 ) -> Config:
     """Load a YAML template or recipe, then apply environment and CLI overrides.
 
+    For training, ``groot`` selects the packaged template if no such local path exists.
     ``extends`` names one base file relative to the declaring YAML. It is removed
     during loading, so saved resolved configs do not depend on template files.
     """
@@ -266,14 +507,16 @@ def load_config(
         if snapshot is not None:
             # Model constructors may request the training config again. Its environment
             # values were already resolved when the verified bytes were parsed.
-            return _finish_config(snapshot[1], source, overrides, expected_task)
+            return _finish_config(clone_config(snapshot[1]), source, overrides, expected_task)
     config_path = source.resolve()
+    if expected_task == "train" and str(path) == "groot" and not config_path.exists():
+        config_path = _PACKAGED_GROOT_TRAIN_TEMPLATE
     payload = _read_config(config_path, allow_extends=allow_extends)
     return _finish_config(resolve_environment(payload), config_path, overrides, expected_task)
 
 
-def clone_config(config: Config) -> Config:
-    return _wrap(copy.deepcopy(to_plain_dict(config)))
+def clone_config(config: Mapping[str, Any]) -> Config:
+    return _wrap(config, clone=True)
 
 
 def resolve_training_runtime(config: Mapping[str, Any], *, world_size: int | None = None) -> Config:
@@ -291,7 +534,7 @@ def resolve_training_runtime(config: Mapping[str, Any], *, world_size: int | Non
             raise ValueError("WORLD_SIZE must be a positive integer.") from exc
     if type(world_size) is not int or world_size <= 0:
         raise ValueError("world_size must be a positive integer.")
-    runtime = _wrap(copy.deepcopy(to_plain_dict(config.get("runtime", {}))))
+    runtime = clone_config(config.get("runtime", {}))
     launcher = str(runtime.get("launcher", "local")).lower()
     if launcher not in {"auto", "local", "accelerate"}:
         raise ValueError(f"Unsupported runtime.launcher={launcher!r}.")

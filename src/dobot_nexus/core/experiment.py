@@ -3,12 +3,31 @@ from __future__ import annotations
 import fcntl
 import logging
 import os
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from dobot_nexus.core.config import Config, save_config
+
+
+def save_run_config(config: Config, run_dir: Path, *, runtime=None) -> None:
+    """Publish the run config on rank zero and report write failures to every rank."""
+    error = None
+    if runtime is None or runtime.is_main_process:
+        try:
+            (run_dir / "logs").mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=run_dir, prefix=".config-") as staging:
+                staged = Path(staging) / "config_resolved.yaml"
+                save_config(config, staged)
+                staged.replace(run_dir / staged.name)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+    if runtime is not None:
+        error = runtime.broadcast_object(error)
+    if error is not None:
+        raise RuntimeError(f"Cannot save resolved config in {run_dir}: {error}")
 
 
 @dataclass

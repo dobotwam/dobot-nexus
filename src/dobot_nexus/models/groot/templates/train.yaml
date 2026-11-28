@@ -1,0 +1,111 @@
+schema_version: 1
+task: train
+algorithm: bc
+
+exp:
+  name: groot_bc
+  output_dir: runs
+  seed: 42
+  auto_suffix: false
+
+model:
+  name: groot
+  target: dobot_nexus.models.groot.modeling_groot:GrootModel
+  checkpoint: ${env:GROOT_BASE_CKPT,/path/to/groot_n1d7_base}
+  backbone_path: ${env:GROOT_BACKBONE_PATH,null}
+  precision: bf16
+  parameter_precision: fp32
+  embodiment_tag: null  # Inherit from an Artifact. Base checkpoints default to new_embodiment.
+  formalize_language: null  # Use the checkpoint's language preprocessing.
+  # Untouched template dimensions inherit the Artifact's trained values. An explicit
+  # conflicting dimension requires model.allow_artifact_codec_override=true.
+  state_dim: 14
+  action_dim: 14
+  action_horizon: 40
+  image_size: [256, 256]
+
+data:
+  format: lerobot
+  format_version: auto
+  path: ${env:VLA_DATASET_PATH,/path/to/lerobot_dataset}
+  batch_size: 64  # Per process; global batch = batch_size * world_size * grad_accum_steps.
+  num_workers: 8
+  fps: null
+  tolerance_s: 1.0e-4
+
+  default_prompt: ""
+  field_mapping:
+    # Public camera names -> LeRobot feature names.
+    images:
+      base: observation.images.top_camera
+      left_wrist: observation.images.left_camera
+      right_wrist: observation.images.right_camera
+    state: observation.state
+    action: action
+    language: task
+  transforms:
+    action:
+      # The untouched template inherits the Artifact's trained action transform.
+      # An explicit conflicting transform requires model.allow_artifact_codec_override=true.
+      type: absolute
+
+runtime:
+  launcher: auto  # One process: local; multiple processes: Accelerate.
+  device: auto
+  # Must match model.precision. FSDP, rather than global AMP autocast, casts
+  # parameters to BF16 only while operators execute.
+  precision: bf16
+  autocast: auto  # auto: Local/DDP AMP, FSDP explicit casts; "off": disable outer AMP.
+  fsdp:
+    enabled: auto  # Enable FSDP only for multi-process training.
+    version: 2
+    # FULL_SHARD shards parameters, gradients, and Adam states across ranks.
+    sharding_strategy: full_shard
+    auto_wrap_policy: transformer_based_wrap
+    transformer_layer_cls_to_wrap:
+      - Qwen3VLTextDecoderLayer
+      - BasicTransformerBlock
+    param_dtype: bf16
+    reduce_dtype: fp32
+    buffer_dtype: fp32
+    # Retained for an explicit version=1 override; FSDP2 preserves parameter
+    # groups through joint prepare and ignores FSDP1-specific controls.
+    use_orig_params: true
+    sync_module_states: true
+    cpu_offload: false
+    backward_prefetch: backward_pre
+    limit_all_gathers: true
+    forward_prefetch: false
+
+optim:
+  name: adamw
+  lr: 2.5e-5
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  weight_decay: 1.0e-10
+
+scheduler:
+  name: warmup_cosine
+  warmup_steps: 1000
+  total_steps: 20000
+  min_lr_ratio: 0.1
+
+train:
+  max_steps: 20000
+  gradient_checkpointing: true
+  grad_accum_steps: 1
+  grad_clip_norm: 1.0
+  log_every: 10
+  save_every: 2000
+  resume_from: null
+  resume_limit: 2
+
+tracking:
+  tensorboard:
+    enabled: true
+    flush_secs: 10
+    max_queue: 10
+  wandb:
+    enabled: false
+    # When both are enabled, W&B syncs TensorBoard events by default.
+    # Set sync_tensorboard: false to record through both SDKs independently.

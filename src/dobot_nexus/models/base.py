@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,12 @@ class BaseVLAModule(nn.Module, ABC):
     @abstractmethod
     def from_config(cls, config, *, mode: str) -> BaseVLAModule:
         raise NotImplementedError
+
+    @staticmethod
+    def validate_artifact_data_overrides(
+        requested: Mapping[str, Any], trained: Mapping[str, Any]
+    ) -> None:
+        """Optionally reject incompatible caller settings before restoring the Artifact's data."""
 
     @abstractmethod
     def build_train_dataloader(self, config):

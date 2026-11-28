@@ -36,6 +36,19 @@ pi05 = [
   "torchvision",
   "lerobot>=0.3,<0.5",
 ]
+groot = [
+  "tensorboard>=2.14",
+  "transformers==4.57.3",
+  "tokenizers==0.22.2",
+  "diffusers>=0.30,<0.36",
+  "datasets",
+  "lerobot>=0.3,<0.5",
+  "Pillow",
+  "torchvision",
+  "einops",
+  "pyarrow",
+  "safetensors",
+]
 legacy-data = ["pandas", "pyarrow", "imageio", "opencv-python-headless", "tqdm"]
 pi0 = [
   "tensorboard>=2.14",
@@ -64,6 +77,8 @@ namespaces = false
 [tool.setuptools.package-data]
 "dobot_nexus.runtime.ray" = ["requirements.txt", "NOTICE.md", "LICENSE"]
 "dobot_nexus.algorithms.rltoken" = ["requirements-rlinf.txt", "NOTICE.md", "LICENSE"]
+"dobot_nexus.models.groot.templates" = ["*.yaml"]
+"dobot_nexus.models.groot.torch_core" = ["LICENSE", "NOTICE.md"]
 "dobot_nexus.models.pi0" = ["assets/*.model"]
 "dobot_nexus.models.pi05" = ["assets/*.model"]
 "dobot_nexus.models.pi05.deploy.profiles" = ["*.yaml"]

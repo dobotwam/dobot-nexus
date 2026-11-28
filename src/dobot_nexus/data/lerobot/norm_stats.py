@@ -29,8 +29,11 @@ class LeRobotNormStatsSpec:
     action_dim: int
     action_horizon: int
     action_transform: ActionTransform
+    mask_episode_padding: bool = False
 
     def validate(self) -> None:
+        if type(self.mask_episode_padding) is not bool:
+            raise ValueError("mask_episode_padding must be a boolean.")
         if not self.state_key or not self.action_key:
             raise ValueError("LeRobot state_key and action_key must be non-empty.")
         if self.state_dim <= 0 or self.action_dim <= 0 or self.action_horizon <= 0:
@@ -48,6 +51,8 @@ class LeRobotNormStatsSpec:
     def fingerprint_payload(self) -> dict[str, Any]:
         return {
             "algorithm_version": _ALGORITHM_VERSION,
+            # Keep the original fingerprint for callers that include repeated tail actions.
+            **({"mask_episode_padding": True} if self.mask_episode_padding else {}),
             "state_key": self.state_key,
             "action_key": self.action_key,
             "state_dim": self.state_dim,
@@ -185,16 +190,15 @@ def calculate_norm_stats_from_episodes(
         state_stats.update(state_array)
         for start in range(0, state_array.shape[0], action_block_size):
             end = min(start + action_block_size, state_array.shape[0])
-            query = np.minimum(
-                np.arange(start, end, dtype=np.int64)[:, None] + offsets,
-                state_array.shape[0] - 1,
-            )
-            chunks = action_array[query]
+            query = np.arange(start, end, dtype=np.int64)[:, None] + offsets
+            chunks = action_array[np.minimum(query, state_array.shape[0] - 1)]
             chunks = apply_action_transform(
                 chunks,
                 state_array[start:end, None, :],
                 spec.action_transform,
             )
+            if spec.mask_episode_padding:
+                chunks = chunks[query < state_array.shape[0]]
             action_stats.update(chunks)
     if episode_count == 0:
         raise ValueError("Cannot calculate normalization statistics for an empty dataset.")

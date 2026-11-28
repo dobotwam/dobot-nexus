@@ -9,7 +9,7 @@ import importlib.metadata
 import subprocess
 import sys
 
-MODEL_NAMES = ("pi05", "pi0")
+MODEL_NAMES = ("pi05", "pi0", "groot")
 COMMON_IMPORTS = (
     "dobot_nexus",
     "torch",
@@ -26,10 +26,14 @@ COMMON_IMPORTS = (
     "torch.utils.tensorboard",
 )
 MODEL_IMPORTS = {
+    "groot": (
+        "transformers", "tokenizers", "diffusers", "torchvision", "PIL",
+        "datasets", "lerobot", "einops",
+    ),
     "pi05": ("torchvision", "sentencepiece", "einops", "PIL", "datasets", "lerobot"),
     "pi0": ("torchvision", "sentencepiece", "einops", "PIL", "datasets", "lerobot"),
 }
-EXPECTED_VERSIONS = {}
+EXPECTED_VERSIONS = {"groot": {"transformers": "4.57.3", "tokenizers": "0.22.2"}}
 EXTRA_IMPORTS = {
     "websocket": ("msgpack", "websockets.sync.client", "websockets.asyncio.server"),
     "serve": ("fastapi", "uvicorn"),

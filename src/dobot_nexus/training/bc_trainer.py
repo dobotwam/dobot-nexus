@@ -10,7 +10,7 @@ import torch
 from dobot_nexus.core.artifacts import ArtifactManager, resume_fingerprint
 from dobot_nexus.core.config import Config
 from dobot_nexus.core.contracts import TrainOutput, TrainResult
-from dobot_nexus.core.experiment import Experiment
+from dobot_nexus.core.experiment import Experiment, save_run_config
 from dobot_nexus.core.import_utils import build_model
 from dobot_nexus.training.ema import ParameterEMA
 from dobot_nexus.training.resume import (
@@ -153,6 +153,7 @@ class BCTrainer:
             config = Config(config, train=Config(config.train, resume_from=str(last_checkpoint)))
         model = build_model(config, mode="train")
         data_loader = model.build_train_dataloader(config)
+        save_run_config(config, self.experiment.run_dir, runtime=self.runtime)
         seed_dataloader(data_loader, base_seed)
         optimizer = _build_optimizer(config, model)
         scheduler = _build_scheduler(config, optimizer)
