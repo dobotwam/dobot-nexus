@@ -25,15 +25,20 @@ BC_CONFIGS = {
 
 class UserExamplesTest(unittest.TestCase):
     def test_documented_pi0_memory_infer_command(self):
-        template = INFER_CONFIGS / "pi0_memory.yaml"
-        command, = [shlex.split(line[2:]) for line in template.read_text().splitlines()
-                    if line.startswith("# python -m ")]
-        self.assertEqual(command[:3], ["python", "-m", "dobot_nexus.models.pi0.memory.infer"])
-        self.assertEqual(ROOT / command[command.index("--config") + 1], template)
-        result = subprocess.run([sys.executable, *command[1:], "--help"], cwd=ROOT,
-                                capture_output=True, text=True, check=True, timeout=30)
-        for flag in ("--config", "--input", "--output"):
-            self.assertIn(flag, result.stdout)
+        for name, module in (
+            ("pi0_memory.yaml", "dobot_nexus.models.pi0.memory.infer"),
+            ("groot_memory.yaml", "dobot_nexus.models.groot.memory.infer"),
+        ):
+            with self.subTest(config=name):
+                template = INFER_CONFIGS / name
+                command, = [shlex.split(line[2:]) for line in template.read_text().splitlines()
+                            if line.startswith("# python -m ")]
+                self.assertEqual(command[:3], ["python", "-m", module])
+                self.assertEqual(ROOT / command[command.index("--config") + 1], template)
+                result = subprocess.run([sys.executable, *command[1:], "--help"], cwd=ROOT,
+                                        capture_output=True, text=True, check=True, timeout=30)
+                for flag in ("--config", "--input", "--output"):
+                    self.assertIn(flag, result.stdout)
 
     def test_launchers_keep_the_callers_python_after_changing_directory(self):
         with tempfile.TemporaryDirectory(prefix="nexus caller ") as directory:
@@ -165,6 +170,8 @@ class UserExamplesTest(unittest.TestCase):
 
         expected_configs = {
             "groot.yaml",
+            "groot_recap.yaml",
+            "groot_memory.yaml",
             "pi0.yaml",
             "pi0_recap.yaml",
             "pi0_memory.yaml",
@@ -202,7 +209,12 @@ class UserExamplesTest(unittest.TestCase):
         for path in INFER_CONFIGS.glob("*.yaml"):
             config = load_config(path, expected_task="infer")
             self.assertEqual(config.task, "infer")
-            if path.name in {"pi0_recap.yaml", "pi0_memory.yaml"}:
+            if path.name in {
+                "pi0_recap.yaml",
+                "pi0_memory.yaml",
+                "groot_recap.yaml",
+                "groot_memory.yaml",
+            }:
                 self.assertEqual(config.server.host, "127.0.0.1")
 
         self.assertEqual(list(EXAMPLES.rglob("norm_stats.json")), [])

@@ -2,7 +2,13 @@
 
 from .templates import train_template_path
 
-__all__ = ["GrootConfig", "GrootModel", "train_template_path"]
+__all__ = [
+    "GrootConfig",
+    "GrootMemoryModel",
+    "GrootModel",
+    "GrootReCapModel",
+    "train_template_path",
+]
 
 
 def __getattr__(name):
@@ -14,4 +20,12 @@ def __getattr__(name):
         from .modeling_groot import GrootModel
 
         return GrootModel
+    if name == "GrootMemoryModel":
+        from .memory.modeling_memory import GrootMemoryModel
+
+        return GrootMemoryModel
+    if name == "GrootReCapModel":
+        from .modeling_recap import GrootReCapModel
+
+        return GrootReCapModel
     raise AttributeError(name)

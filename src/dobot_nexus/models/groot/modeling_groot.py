@@ -11,6 +11,7 @@ from pathlib import Path
 import torch
 from torch.nn import functional as F
 
+from dobot_nexus.core.config import Config
 from dobot_nexus.core.contracts import (
     ObservationBatch,
     PolicyOutput,
@@ -22,7 +23,7 @@ from dobot_nexus.data import save_norm_stats
 from dobot_nexus.models.base import BaseVLAModule
 
 from .configuration_groot import GrootConfig, _bool, validate_artifact_data_overrides
-from .data_adapter_groot import GrootDataAdapter, move_inputs
+from .data_adapter_groot import GrootDataAdapter, move_inputs, move_model_kwargs
 from .torch_core.configuration import Gr00tN1d7CoreConfig
 from .torch_core.groot_n1d7 import Gr00tN1d7Core
 from .training.checkpoint import load_groot_checkpoint, strip_prefixes
@@ -69,15 +70,25 @@ class GrootModel(BaseVLAModule):
         if restore_rotary is not None:
             restore_rotary()
         if mode == "train":
+            tune_memory = _bool(
+                config.get("model", {}).get("tune_memory", True), "model.tune_memory"
+            )
             for name, flags in (
                 ("backbone", (cfg.tune_llm, cfg.tune_visual, cfg.tune_top_llm_layers)),
-                ("action_head", (cfg.tune_projector, cfg.tune_diffusion_model, cfg.tune_vlln)),
+                (
+                    "action_head",
+                    (cfg.tune_projector, cfg.tune_diffusion_model, cfg.tune_vlln, tune_memory),
+                ),
             ):
-                setter = getattr(
-                    getattr(self.core_model, name, None), "set_trainable_parameters", None
-                )
+                component = getattr(self.core_model, name, None)
+                setter = getattr(component, "set_trainable_parameters", None)
                 if setter is not None:
-                    setter(*flags)
+                    try:
+                        setter(*flags)
+                    except TypeError:
+                        setter(*flags[:3])
+                elif component is not None and not any(flags):
+                    component.requires_grad_(False)
             if {p.dtype for p in self.parameters()} != {torch.float32}:
                 raise RuntimeError("GR00T training requires FP32 master parameters")
             if not any(p.requires_grad for p in self.parameters()):
@@ -118,10 +129,12 @@ class GrootModel(BaseVLAModule):
             self.groot_config, self.root_config, processor=processor, mode=self.mode
         )
 
-    def encode_features(self, vl_input, action_input):
-        return self.core_model.encode_features(vl_input, action_input)
+    def encode_features(self, vl_input, action_input, **kwargs):
+        return self.core_model.encode_features(vl_input, action_input, **kwargs)
 
     def _record_config(self, config):
+        model_cfg = config.setdefault("model", Config())
+        data_cfg = config.setdefault("data", Config())
         for key in (
             "state_dim",
             "action_dim",
@@ -136,13 +149,20 @@ class GrootModel(BaseVLAModule):
             "formalize_language",
             "attention_backend",
         ):
-            config["model"][key] = getattr(self.groot_config, key)
-        config["model"]["image_size"] = list(self.groot_config.image_size)
-        config["model"]["camera_names"] = list(self.groot_config.camera_names)
-        config["data"]["mask_episode_padding"] = self.adapter.pipeline.mask_episode_padding
-        config["data"]["normalization"] = self.adapter.pipeline.normalization
+            model_cfg[key] = getattr(self.groot_config, key)
+        model_cfg["image_size"] = list(self.groot_config.image_size)
+        model_cfg["camera_names"] = list(self.groot_config.camera_names)
+        if not model_cfg.get("processor_path") and self.groot_config.processor_path:
+            model_cfg["processor_path"] = self.groot_config.processor_path
+        resolved_action = (
+            self.root_config.get("data", {}).get("transforms", {}).get("action")
+        )
+        if resolved_action is not None:
+            data_cfg.setdefault("transforms", Config())["action"] = Config(dict(resolved_action))
+        data_cfg["mask_episode_padding"] = self.adapter.pipeline.mask_episode_padding
+        data_cfg["normalization"] = self.adapter.pipeline.normalization
         if self.adapter.pipeline.norm_stats_path:
-            config["data"]["norm_stats_path"] = str(self.adapter.pipeline.norm_stats_path)
+            data_cfg["norm_stats_path"] = str(self.adapter.pipeline.norm_stats_path)
 
     def build_train_dataloader(self, config):
         if self.mode != "train":
@@ -160,12 +180,13 @@ class GrootModel(BaseVLAModule):
         # LocalRuntime keeps FP32 masters and handles AMP in its training context.
         vl = move_inputs(batch["vl_input"], device, parameter.dtype)
         inputs = move_inputs(batch["action_input"], device, parameter.dtype)
+        extra = move_model_kwargs(batch.get("model_kwargs"), device, parameter.dtype)
         rng = (
             torch.cuda.default_generators[device.index]
             if device.type == "cuda"
             else torch.default_generator
         )
-        loss = self.core_model.compute_loss(vl, inputs, rng=rng)["loss"]
+        loss = self.core_model.compute_loss(vl, inputs, rng=rng, **extra)["loss"]
         return TrainOutput(
             loss=loss, metrics={"bc_loss": loss.detach(), "flow_loss": loss.detach()}
         )
@@ -215,7 +236,12 @@ class GrootModel(BaseVLAModule):
             and cfg.torch_dtype != param.dtype,
         ):
             pred = self.core_model.sample_actions(
-                encoded.vl_input, encoded.action_input, num_steps=steps, noise=noise, rng=rng
+                encoded.vl_input,
+                encoded.action_input,
+                num_steps=steps,
+                noise=noise,
+                rng=rng,
+                **encoded.model_kwargs,
             )
         actions = pred["action_pred"].to(device="cpu", dtype=torch.float32).numpy()
         model_ms = (time.perf_counter() - model_start) * 1000

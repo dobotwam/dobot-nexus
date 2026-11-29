@@ -339,13 +339,77 @@ def resolve_autocast(config: Mapping[str, Any]) -> str:
     raise ValueError("runtime.autocast must be 'auto' or 'off'.")
 
 
+def resolve_checkpoint_artifact(checkpoint: Any) -> Path | None:
+    if not isinstance(checkpoint, (str, Path)) or not str(checkpoint).strip():
+        return None
+    expanded = Path(checkpoint).expanduser()
+    if not expanded.is_absolute():
+        expanded = Path.cwd() / expanded
+    if expanded.name in {"", ".", ".."}:
+        lexical = expanded.resolve()
+    else:
+        lexical = expanded.parent.resolve() / expanded.name
+    variants: list[Path] = []
+    seen: set[Path] = set()
+    current = lexical
+    for _ in range(40):
+        if current in seen:
+            break
+        seen.add(current)
+        variants.append(current)
+        if not current.is_symlink():
+            break
+        hop = Path(os.readlink(current))
+        if not hop.is_absolute():
+            hop = current.parent / hop
+        current = (
+            hop.resolve() if hop.name in {"", ".", ".."} else (hop.parent.resolve() / hop.name)
+        )
+    resolved = lexical.resolve()
+    if resolved not in seen:
+        variants.append(resolved)
+
+    def is_artifact_root(directory: Path) -> bool:
+        return (
+            (directory / "manifest.yaml").is_file()
+            or (directory / "deployment/groot_config.json").is_file()
+            or (directory / "deployment/memory/vision.npz").is_file()
+            or (
+                (directory / "config_resolved.yaml").is_file()
+                and (directory / "deployment").is_dir()
+            )
+        )
+
+    for path in variants:
+        if path.is_dir():
+            if is_artifact_root(path):
+                return path
+            if path.parts[-2:] == ("deployment", "pytorch") and is_artifact_root(path.parents[1]):
+                return path.parents[1]
+            if (
+                path.name == "deployment"
+                and (path / "groot_config.json").is_file()
+                and is_artifact_root(path.parent)
+            ):
+                return path.parent
+        elif path.is_file():
+            if (
+                path.parts[-3:] == ("deployment", "pytorch", "full_weights.pt")
+                and is_artifact_root(path.parents[2])
+            ):
+                return path.parents[2]
+            if path.parts[-2:] == ("deployment", "full_weights.pt") and is_artifact_root(
+                path.parents[1]
+            ):
+                return path.parents[1]
+    for path in variants:
+        if path.is_file() and is_artifact_root(path.parent):
+            return path.parent
+    return None
+
+
 def _is_artifact_checkpoint(checkpoint: Any) -> bool:
-    if not isinstance(checkpoint, (str, Path)) or not checkpoint:
-        return False
-    root = Path(checkpoint).expanduser()
-    if root.is_file() and root.parts[-3:] == ("deployment", "pytorch", "full_weights.pt"):
-        root = root.parents[2]
-    return (root / "manifest.yaml").is_file() or (root / "deployment/groot_config.json").is_file()
+    return resolve_checkpoint_artifact(checkpoint) is not None
 
 
 def validate_config(config: Mapping[str, Any], expected_task: str | None = None) -> None:

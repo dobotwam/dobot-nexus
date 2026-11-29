@@ -120,18 +120,32 @@ class ConfigTest(unittest.TestCase):
         fields = ("state_dim", "action_dim", "action_horizon")
         null_dims = [f"model.{field}=null" for field in fields]
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            temp_root = Path(directory)
+            root = temp_root / "checkpoints/step_10"
+            sibling = temp_root / "checkpoints/step_20"
+            sibling.mkdir(parents=True)
+            active_link = temp_root / "active"
+            active_link.symlink_to(sibling)
             weights = root / "deployment/pytorch/full_weights.pt"
             weights.parent.mkdir(parents=True)
             weights.touch()
-            for path in (root, weights):
+            for path in (root, weights, f"{active_link}/../step_10"):
                 with self.assertRaisesRegex(ValueError, "state_dim"):
                     load_config(template, [f"model.checkpoint={path}", *null_dims])
             for marker in (root / "manifest.yaml", root / "deployment/groot_config.json"):
                 marker.touch()
-                for path in (root, weights):
+                for path in (root, weights, weights.parent, f"{active_link}/../step_10"):
                     cfg = load_config(template, [f"model.checkpoint={path}", *null_dims])
                     self.assertIsNone(cfg.model.action_horizon)
+                previous = Path.cwd()
+                try:
+                    os.chdir(weights.parent)
+                    rel_cfg = load_config(
+                        template, ["model.checkpoint=full_weights.pt", *null_dims]
+                    )
+                    self.assertIsNone(rel_cfg.model.action_horizon)
+                finally:
+                    os.chdir(previous)
                 marker.unlink()
 
     def test_template_provenance_survives_copy_and_stays_out_of_serialization(self):

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -34,6 +35,7 @@ class EncodedObservation:
     vl_input: dict[str, torch.Tensor]
     action_input: dict[str, torch.Tensor | int]
     raw_state: torch.Tensor
+    model_kwargs: dict[str, Any] = field(default_factory=dict)
 
 
 def _load_processor(path, local_files_only):
@@ -244,15 +246,15 @@ class GrootPipeline:
             raw_state=torch.tensor(raw_state, dtype=torch.float32),
         )
 
+    def _prompt(self, frame) -> str:
+        return frame.get("prompt") or frame.get(self.language_key) or self.default_prompt
+
     def collate_items(self, items):
         cfg = self.model_config
         if not items:
             raise ValueError("Cannot collate an empty GR00T batch")
         images = [[frame[key] for key in cfg.camera_mapping.values()] for frame in items]
-        prompts = [
-            frame.get("prompt") or frame.get(self.language_key) or self.default_prompt
-            for frame in items
-        ]
+        prompts = [self._prompt(frame) for frame in items]
         pad_key = self.action_key + "_is_pad"
         padding = None
         if self.mask_episode_padding and any(pad_key in frame for frame in items):

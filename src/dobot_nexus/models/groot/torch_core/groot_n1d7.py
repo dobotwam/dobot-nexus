@@ -111,6 +111,8 @@ class Gr00tN1d7ActionHead(nn.Module):
 
         # State dropout parameters
         self.state_dropout_prob = config.state_dropout_prob
+        self.memory_encoder = None
+        self.tune_memory = True
 
         for block in self.modules():
             if hasattr(block, "force_math_sdpa"):
@@ -120,12 +122,24 @@ class Gr00tN1d7ActionHead(nn.Module):
             config.tune_projector, config.tune_diffusion_model, config.tune_vlln
         )
 
+    def _memory_blocks(self):
+        return [
+            block
+            for block in getattr(self.model, "transformer_blocks", ())
+            if getattr(block, "memory_modulation", None) is not None
+        ]
+
     def set_trainable_parameters(
-        self, tune_projector: bool, tune_diffusion_model: bool, tune_vlln: bool
+        self,
+        tune_projector: bool,
+        tune_diffusion_model: bool,
+        tune_vlln: bool,
+        tune_memory: bool = True,
     ):
         self.tune_projector = tune_projector
         self.tune_diffusion_model = tune_diffusion_model
         self.tune_vlln = tune_vlln
+        self.tune_memory = tune_memory
         for p in self.parameters():
             p.requires_grad = True
         if not tune_projector:
@@ -139,6 +153,10 @@ class Gr00tN1d7ActionHead(nn.Module):
         if not tune_vlln:
             self.vlln.requires_grad_(False)
             self.vl_self_attention.requires_grad_(False)
+        if self.memory_encoder is not None:
+            self.memory_encoder.requires_grad_(tune_memory)
+        for block in self._memory_blocks():
+            block.memory_modulation.requires_grad_(tune_memory)
 
     def set_frozen_modules_to_eval_mode(self):
         """
@@ -155,9 +173,45 @@ class Gr00tN1d7ActionHead(nn.Module):
                     self.position_embedding.eval()
             if not self.tune_diffusion_model:
                 self.model.eval()
+                if self.tune_memory:
+                    for block in self._memory_blocks():
+                        block.memory_modulation.train()
             if not self.tune_vlln:
                 self.vlln.eval()
                 self.vl_self_attention.eval()
+            if self.memory_encoder is not None and not self.tune_memory:
+                self.memory_encoder.eval()
+
+    def _encode_memory(self, memory_inputs, *, batch_size: int, device, dtype):
+        if self.memory_encoder is None:
+            if memory_inputs is not None:
+                raise ValueError("Memory inputs require an installed GR00T memory encoder.")
+            return {}
+        if not isinstance(memory_inputs, (tuple, list)) or len(memory_inputs) != 3:
+            raise ValueError("GR00T Memory requires memory_inputs=(features, positions, mask).")
+        features, positions, mask = memory_inputs
+        if (
+            not isinstance(features, torch.Tensor)
+            or not isinstance(positions, torch.Tensor)
+            or not isinstance(mask, torch.Tensor)
+            or features.ndim != 3
+            or positions.ndim != 3
+            or mask.ndim != 2
+            or features.shape[0] != batch_size
+            or features.shape[2] != 2048
+            or positions.shape != (batch_size, features.shape[1], 768)
+            or mask.shape != (batch_size, features.shape[1])
+            or features.shape[1] < 1
+            or mask.dtype != torch.bool
+        ):
+            raise ValueError("Invalid GR00T memory_inputs shapes or mask dtype.")
+        if not mask.any(dim=-1).all():
+            raise ValueError("GR00T Memory requires at least one valid frame per sample.")
+        tokens = self.memory_encoder(
+            features.to(device=device, dtype=dtype),
+            positions.to(device=device, dtype=dtype),
+        )
+        return {"memory_tokens": tokens, "memory_mask": mask.to(device=device)}
 
     def sample_time(self, batch_size, *, device, dtype, rng=None):
         sample_device = rng.device if rng else device
@@ -179,18 +233,27 @@ class Gr00tN1d7ActionHead(nn.Module):
             )
         return {**backbone_output, "backbone_features": features}
 
-    def encode_features(self, backbone_output, action_input):
+    def encode_features(self, backbone_output, action_input, *, memory_inputs=None):
         self.set_frozen_modules_to_eval_mode()
         processed = self.process_backbone_output(backbone_output)
         state = action_input["state"]
         if state.shape[1:] != (self.config.state_history_length, self.config.max_state_dim):
             raise ValueError(f"Unexpected GR00T state history shape {tuple(state.shape)}")
         features = self.state_encoder(state.flatten(1).unsqueeze(1), _embodiment(action_input))
-        return dict(
+        result = dict(
             backbone_output=backbone_output,
             backbone_features=processed["backbone_features"],
             state_features=features,
         )
+        result.update(
+            self._encode_memory(
+                memory_inputs,
+                batch_size=len(state),
+                device=features.device,
+                dtype=features.dtype,
+            )
+        )
+        return result
 
     def _velocity(
         self,
@@ -202,6 +265,9 @@ class Gr00tN1d7ActionHead(nn.Module):
         backbone_output,
         *,
         sa_attention_mask=None,
+        memory_tokens=None,
+        memory_mask=None,
+        memory_kv=None,
     ):
         features = self.action_encoder(actions, timesteps, embodiment_id)
         if self.config.add_pos_embed:
@@ -211,6 +277,12 @@ class Gr00tN1d7ActionHead(nn.Module):
         kwargs = {}
         if self.config.use_alternate_vl_dit:
             kwargs.update(image_mask=backbone_output["image_mask"], backbone_attention_mask=mask)
+        if memory_tokens is not None or self._memory_blocks():
+            kwargs.update(
+                memory_tokens=memory_tokens,
+                memory_mask=memory_mask,
+                memory_kv=memory_kv,
+            )
         out = self.model(
             hidden_states=torch.cat([state_features, features], dim=1),
             encoder_hidden_states=backbone_features,
@@ -221,9 +293,11 @@ class Gr00tN1d7ActionHead(nn.Module):
         )
         return self.action_decoder(out[:, -actions.shape[1] :], embodiment_id)
 
-    def compute_loss(self, backbone_output, action_input, *, rng=None):
+    def compute_loss(self, backbone_output, action_input, *, rng=None, memory_inputs=None):
         """Use rng for flow noise, Beta time and state dropout. Module dropout uses global RNG."""
-        features = self.encode_features(backbone_output, action_input)
+        features = self.encode_features(
+            backbone_output, action_input, memory_inputs=memory_inputs
+        )
         actions = action_input["action"]
         mask = action_input["action_mask"]
         if mask.shape != actions.shape:
@@ -285,8 +359,10 @@ class Gr00tN1d7ActionHead(nn.Module):
             backbone_features=features["backbone_features"],
         )
 
-    def forward(self, backbone_output, action_input, *, rng=None):
-        return self.compute_loss(backbone_output, action_input, rng=rng)
+    def forward(self, backbone_output, action_input, *, rng=None, memory_inputs=None):
+        return self.compute_loss(
+            backbone_output, action_input, rng=rng, memory_inputs=memory_inputs
+        )
 
     def sample_actions_with_features(
         self,
@@ -296,10 +372,13 @@ class Gr00tN1d7ActionHead(nn.Module):
         backbone_output,
         action_input=None,
         *,
+        memory_tokens=None,
+        memory_mask=None,
         num_steps=None,
         noise=None,
         rng=None,
         options=None,
+        _cache_memory: bool | None = None,
     ):
         steps = self.num_inference_timesteps if num_steps is None else num_steps
         if type(steps) is not int or steps < 1:
@@ -309,21 +388,40 @@ class Gr00tN1d7ActionHead(nn.Module):
         actions = _noise(shape, device, dtype, rng) if noise is None else noise.to(device, dtype)
         if actions.shape != shape:
             raise ValueError(f"Expected noise shape {shape}, got {tuple(actions.shape)}")
+        use_cache = (not self.training) if _cache_memory is None else bool(_cache_memory)
+        if use_cache and self.training and memory_tokens is not None:
+            raise RuntimeError("History KV caching requires eval mode.")
+        memory_kv = None
+        if memory_tokens is not None and use_cache and hasattr(self.model, "transformer_blocks"):
+            memory_kv = tuple(
+                None
+                if getattr(block, "memory_modulation", None) is None
+                else block.memory_modulation.attention.prepare_memory(memory_tokens)
+                for block in self.model.transformer_blocks
+            )
         vel_strength = (options or {}).get("vel_strength", 1.0)
         for step in range(steps):
             t = int((step / float(steps)) * self.num_timestep_buckets)
             times = torch.full((shape[0],), t, device=device, dtype=torch.long)
             pred = self._velocity(
-                actions, times, embodiment_id, backbone_features, state_features, backbone_output
+                actions,
+                times,
+                embodiment_id,
+                backbone_features,
+                state_features,
+                backbone_output,
+                memory_tokens=memory_tokens,
+                memory_mask=memory_mask,
+                memory_kv=memory_kv,
             )
             actions = actions + (1.0 / steps) * pred * vel_strength
         return dict(
             action_pred=actions, backbone_features=backbone_features, state_features=state_features
         )
 
-    def sample_actions(self, backbone_output, action_input, **kwargs):
+    def sample_actions(self, backbone_output, action_input, *, memory_inputs=None, **kwargs):
         return self.sample_actions_with_features(
-            **self.encode_features(backbone_output, action_input),
+            **self.encode_features(backbone_output, action_input, memory_inputs=memory_inputs),
             embodiment_id=_embodiment(action_input),
             action_input=action_input,
             **kwargs,
@@ -364,16 +462,24 @@ class Gr00tN1d7Core(nn.Module):
             config, denoiser=denoiser, attention_backend=attention_backend
         )
 
-    def encode_features(self, vl_input, action_input):
-        return self.action_head.encode_features(self.backbone(vl_input), action_input)
+    def encode_features(self, vl_input, action_input, *, memory_inputs=None):
+        return self.action_head.encode_features(
+            self.backbone(vl_input), action_input, memory_inputs=memory_inputs
+        )
 
-    def compute_loss(self, vl_input, action_input, *, rng=None, backbone_output=None):
+    def compute_loss(
+        self, vl_input, action_input, *, rng=None, backbone_output=None, memory_inputs=None
+    ):
         if backbone_output is None:
             backbone_output = self.backbone(vl_input)
-        return self.action_head(backbone_output, action_input, rng=rng)
+        return self.action_head(
+            backbone_output, action_input, rng=rng, memory_inputs=memory_inputs
+        )
 
-    def forward(self, vl_input, action_input, *, rng=None):
-        return self.compute_loss(vl_input, action_input, rng=rng)
+    def forward(self, vl_input, action_input, *, rng=None, memory_inputs=None):
+        return self.compute_loss(
+            vl_input, action_input, rng=rng, memory_inputs=memory_inputs
+        )
 
     def sample_actions(self, vl_input, action_input, **kwargs):
         return self.action_head.sample_actions(self.backbone(vl_input), action_input, **kwargs)

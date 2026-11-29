@@ -1,0 +1,20 @@
+# Generic GR00T RECAP policy training. Supply BC statistics and advantage annotations.
+# Prepare returns, value critic, and advantage labels via:
+#   python -m dobot_nexus.algorithms.recap.cli returns --config examples/configs/recap/groot_offline.yaml
+#   python -m dobot_nexus.algorithms.recap.cli train-value --config examples/configs/recap/groot_offline.yaml
+#   python -m dobot_nexus.algorithms.recap.cli label --config examples/configs/recap/groot_offline.yaml --checkpoint /path/to/value_ckpt
+extends: groot.yaml
+exp:
+  name: groot_recap
+model:
+  target: dobot_nexus.models.groot.modeling_recap:GrootReCapModel
+  recap:
+    schema_version: 2
+    recipe: dobot_acp_v1
+    unconditional_prob: 0.3
+data:
+  format_version: v2.1
+  normalization: quantile
+  norm_stats_path: ${env:RECAP_BC_NORM_STATS,/path/to/bc/deployment/assets/norm_stats.json}
+  recap:
+    annotations: ${env:RECAP_ANNOTATIONS,/path/to/recap_annotations}

@@ -1,0 +1,17 @@
+# Positive/negative/base conditioning for GR00T RECAP inference; full CFG is not supported.
+extends: groot.yaml
+exp:
+  name: groot_recap_infer
+model:
+  target: dobot_nexus.models.groot.modeling_recap:GrootReCapModel
+  artifact: ${env:RECAP_ARTIFACT,runs/groot_recap/checkpoints/latest_deployment.txt}
+  state_dim: null
+  action_dim: null
+  action_horizon: null
+inference:
+  execute_steps: 8
+  recap:
+    condition: base  # Match reference rollout; select positive explicitly for ACP evaluation.
+server:
+  host: 127.0.0.1
+  port: 12021

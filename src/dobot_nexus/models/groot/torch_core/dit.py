@@ -29,7 +29,10 @@ from torch.utils.checkpoint import checkpoint
 
 
 def _run_block(model, block, *args):
-    if model.training and model.gradient_checkpointing:
+    block_training = model.training or bool(
+        getattr(getattr(block, "memory_modulation", None), "training", False)
+    )
+    if torch.is_grad_enabled() and block_training and model.gradient_checkpointing:
         fn = getattr(model, "_gradient_checkpointing_func", None)
         if fn is not None:
             return fn(block, *args)
@@ -156,6 +159,7 @@ class BasicTransformerBlock(nn.Module):
             self.final_dropout = nn.Dropout(dropout)
         else:
             self.final_dropout = None
+        self.memory_modulation = None
 
     @property
     def force_math_sdpa(self):
@@ -173,6 +177,9 @@ class BasicTransformerBlock(nn.Module):
         encoder_hidden_states: torch.Tensor | None = None,
         encoder_attention_mask: torch.Tensor | None = None,
         temb: torch.LongTensor | None = None,
+        memory_tokens: torch.Tensor | None = None,
+        memory_mask: torch.Tensor | None = None,
+        memory_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         # 0. Self-Attention
         if self.norm_type == "ada_norm":
@@ -224,8 +231,15 @@ class BasicTransformerBlock(nn.Module):
         if hidden_states.ndim == 4:
             hidden_states = hidden_states.squeeze(1)
 
-        # 4. Feed-forward
-        norm_hidden_states = self.norm3(hidden_states)
+        # 4. Feed-forward (with optional FrameSample history modulation)
+        ffn_input = hidden_states
+        if self.memory_modulation is not None:
+            if memory_tokens is None or memory_mask is None:
+                raise ValueError("GR00T DiT block requires memory tokens and mask.")
+            ffn_input = self.memory_modulation(
+                hidden_states, memory_tokens, memory_mask, cached_kv=memory_kv
+            )
+        norm_hidden_states = self.norm3(ffn_input)
         ff_output = self.ff(norm_hidden_states)
 
         hidden_states = ff_output + hidden_states
@@ -313,6 +327,9 @@ class DiT(ModelMixin, ConfigMixin):
         return_all_hidden_states: bool = False,
         *,
         attention_mask: torch.Tensor | None = None,
+        memory_tokens: torch.Tensor | None = None,
+        memory_mask: torch.Tensor | None = None,
+        memory_kv: tuple[tuple[torch.Tensor, torch.Tensor] | None, ...] | None = None,
     ):
         # Encode timesteps
         temb = self.timestep_encoder(timestep)
@@ -330,7 +347,19 @@ class DiT(ModelMixin, ConfigMixin):
                 context = None
             mask = encoder_attention_mask if context is not None else None
             self_mask = attention_mask if context is None else None
-            hidden_states = _run_block(self, block, hidden_states, self_mask, context, mask, temb)
+            layer_memory_kv = None if memory_kv is None else memory_kv[idx]
+            hidden_states = _run_block(
+                self,
+                block,
+                hidden_states,
+                self_mask,
+                context,
+                mask,
+                temb,
+                memory_tokens,
+                memory_mask,
+                layer_memory_kv,
+            )
             if return_all_hidden_states:
                 all_hidden_states.append(hidden_states)
 
@@ -365,6 +394,9 @@ class AlternateVLDiT(DiT):
         backbone_attention_mask: torch.Tensor | None = None,
         *,
         attention_mask: torch.Tensor | None = None,
+        memory_tokens: torch.Tensor | None = None,
+        memory_mask: torch.Tensor | None = None,
+        memory_kv: tuple[tuple[torch.Tensor, torch.Tensor] | None, ...] | None = None,
     ):
         assert image_mask is not None, "Image mask is required"
 
@@ -395,7 +427,19 @@ class AlternateVLDiT(DiT):
                     else image_attention_mask
                 )
             self_mask = attention_mask if context is None else None
-            hidden_states = _run_block(self, block, hidden_states, self_mask, context, mask, temb)
+            layer_memory_kv = None if memory_kv is None else memory_kv[idx]
+            hidden_states = _run_block(
+                self,
+                block,
+                hidden_states,
+                self_mask,
+                context,
+                mask,
+                temb,
+                memory_tokens,
+                memory_mask,
+                layer_memory_kv,
+            )
             if return_all_hidden_states:
                 all_hidden_states.append(hidden_states)
 

@@ -9,4 +9,5 @@ Dobot Nexus v2 uses standalone config and Artifact serialization, removes the
 external registry, dm-tree and albumentations dependencies, and implements
 meta-device construction and generator-aware Beta flow matching. The Qwen3-VL
 rotary embedding and image split use CPU grid control flow for B300 sm_103 NVRTC
-compatibility. The local DiT supports activation checkpointing and explicit math SDPA.
+compatibility. The local DiT supports activation checkpointing, explicit math SDPA,
+and optional FrameSample history modulation hooks.

@@ -18,6 +18,25 @@ def move_inputs(inputs: dict[str, torch.Tensor | int], device, compute_dtype=Non
     return moved
 
 
+def move_model_kwargs(kwargs: dict | None, device, compute_dtype=None) -> dict:
+    if not kwargs:
+        return {}
+
+    def move_value(value):
+        if torch.is_tensor(value):
+            dtype = compute_dtype if value.is_floating_point() else None
+            return value.to(device=device, dtype=dtype, non_blocking=True)
+        if isinstance(value, tuple):
+            return tuple(move_value(v) for v in value)
+        if isinstance(value, list):
+            return [move_value(v) for v in value]
+        if isinstance(value, dict):
+            return {k: move_value(v) for k, v in value.items()}
+        return value
+
+    return {key: move_value(value) for key, value in kwargs.items()}
+
+
 class GrootDataAdapter(BaseDataAdapter):
     def __init__(self, config, root_config, *, processor=None, mode=None):
         self.config = config
@@ -29,11 +48,14 @@ class GrootDataAdapter(BaseDataAdapter):
         else:
             items = [raw_batch] if isinstance(raw_batch, dict) else raw_batch
             batch = self.pipeline.collate_items(items)
-        return dict(
+        result = dict(
             vl_input=move_inputs(batch["vl_input"], device),
             action_input=move_inputs(batch["action_input"], device),
             raw_state=batch["raw_state"],
         )
+        if batch.get("model_kwargs"):
+            result["model_kwargs"] = move_model_kwargs(batch["model_kwargs"], device)
+        return result
 
     def encode_observation(self, observation: ObservationBatch) -> EncodedObservation:
         obs = ObservationBatch.from_value(observation)
@@ -47,6 +69,7 @@ class GrootDataAdapter(BaseDataAdapter):
             move_inputs(encoded.vl_input, device, compute_dtype),
             move_inputs(encoded.action_input, device, compute_dtype),
             encoded.raw_state,
+            move_model_kwargs(encoded.model_kwargs, device, compute_dtype),
         )
 
     def decode_actions(self, raw_actions, *, aux=None) -> PolicyOutput:

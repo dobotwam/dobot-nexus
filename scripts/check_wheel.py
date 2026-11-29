@@ -34,6 +34,8 @@ def main():
             entries = archive.namelist()
             assert not any('/models/act/' in p for p in entries)
             assert 'dobot_nexus/models/groot/modeling_groot.py' in entries
+            assert 'dobot_nexus/models/groot/modeling_recap.py' in entries
+            assert 'dobot_nexus/models/groot/memory/modeling_memory.py' in entries
             template = 'dobot_nexus/models/groot/templates/train.yaml'
             assert template in entries
             checkout_template = Path('examples/configs/train/groot.yaml')
@@ -81,9 +83,15 @@ for target in targets:
     import_from_string(target)
 with patch.dict(sys.modules, {"transformers": None, "diffusers": None}):
     from dobot_nexus.core.config import load_config, save_config
-    from dobot_nexus.models.groot import GrootConfig, train_template_path
-    from dobot_nexus.models.groot.modeling_groot import GrootModel
-    assert pathlib.Path(sys.modules[GrootModel.__module__].__file__).is_relative_to(INSTALLED)
+    from dobot_nexus.models.groot import (
+        GrootConfig,
+        GrootMemoryModel,
+        GrootModel,
+        GrootReCapModel,
+        train_template_path,
+    )
+    for cls in (GrootModel, GrootMemoryModel, GrootReCapModel):
+        assert pathlib.Path(sys.modules[cls.__module__].__file__).is_relative_to(INSTALLED)
     assert train_template_path().is_relative_to(INSTALLED)
     artifact = pathlib.Path('groot-artifact').resolve()
     deployment = artifact / 'deployment'

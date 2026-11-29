@@ -18,6 +18,7 @@ from dobot_nexus.core.config import (
     is_template_default,
     load_config,
     resolve_autocast,
+    resolve_checkpoint_artifact,
     resolve_training_runtime,
 )
 
@@ -143,11 +144,8 @@ def _checkpoint_configs(config, model, mode):
     backbone_dir = _checkpoint_directory(backbone_path) if backbone_path else None
     core, backbone_config = {}, model.get("backbone_config")
     if checkpoint:
-        root = Path(checkpoint).expanduser()
-        if root.parts[-3:] == ("deployment", "pytorch", "full_weights.pt"):
-            root = root.parents[2]
-        else:
-            root = _checkpoint_directory(root)
+        artifact_root = resolve_checkpoint_artifact(checkpoint)
+        root = artifact_root if artifact_root is not None else _checkpoint_directory(checkpoint)
         deployment = root / "deployment"
         path = root / "config.json"
         if (deployment / "groot_config.json").is_file():

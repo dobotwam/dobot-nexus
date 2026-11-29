@@ -67,4 +67,9 @@ jobs:
       - name: Test native GR00T contracts
         env:
           NEXUS_REQUIRE_GROOT_DEPS: '1'
-        run: python -m unittest tests/models/groot/test_groot_bc.py -v
+        run: >-
+          python -m unittest
+          tests/models/groot/test_groot_bc.py
+          tests/models/groot/test_groot_memory.py
+          tests/models/groot/test_groot_recap.py
+          -v

@@ -1,6 +1,6 @@
 # GR00T-N1.7 训练与推理指南
 
-本文说明如何在 Dobot Nexus v2 中使用原生自包含的 **GR00T-N1.7 (`GrootModel`)** 策略完成行为克隆（BC）训练、Schema v2 Artifact 导出、离线评测与在线 HTTP 服务部署，并概述后续 `Memory`、`RECAP`、`RLToken` 扩展接口。
+本文说明如何在 Dobot Nexus v2 中使用原生自包含的 **GR00T-N1.7** 策略家族完成 **行为克隆（`GrootModel`）**、**长时序历史记忆（`GrootMemoryModel`）** 与 **离线优势条件策略 RECAP / ACP（`GrootReCapModel`）** 的训练、Schema v2 Artifact 导出、离线评测与在线 HTTP / WebSocket 服务部署。
 
 ## 1. 架构与能力边界
 
@@ -125,10 +125,89 @@ session = policy.create_session(SessionOptions(execute_steps=8))
 
 ---
 
-## 6. 多算法扩展接口（Memory / RECAP / RLToken）
+## 6. GR00T-Memory 长时序历史记忆（FrameSample v1）
 
-`GrootModel` 与 `Gr00tN1d7Core` 已按 `Pi05Model` 同构方式预留内部扩展点：
+`GrootMemoryModel`（`dobot_nexus.models.groot.memory.modeling_memory:GrootMemoryModel`）在 `AlternateVLDiT` / `DiT` 每个变换器块的 `norm3` 前注入零初始化门控交叉注意力调制层（`GrootMemoryModulation`）：
 
-- **`_configure_core()` / `_load_core_checkpoint()` / `_build_adapter()`**：供后续 `GrootMemoryModel` 挂载历史视觉帧压缩记忆交叉注意力层与 `MemoryDataAdapter`。
-- **双路提示词条件路由**：供后续 `GrootReCapModel` 复用 `dobot_nexus.algorithms.recap` 与 `modules/value`，在 `training_step()` 中按优势标签切换基础提示词与 `Advantage: positive/negative` 条件输入。
-- **`encode_features()` / `sample_actions_with_features()`**：直接导出 `backbone_features` 与 `state_features`，供后续 `GrootRLTokenModel` 接入隐空间瓶颈 Token 编码器与残差 TD3 策略。
+- **Step-0 零扰动恒等初始化**：`model.memory_initialization: base` 允许直接从预训练 GR00T BC 检查点启动，第 0 步输出与基础 BC 模型逐位一致；微调已有 Memory Artifact 时设为 `trained`。
+- **单请求 KV 缓存**：推理采样阶段对历史视觉记忆仅做一次 $(K_{\text{rope}}, V)$ 投影并在多步扩散去噪间复用。
+- **自包含冻结视觉编码器**：Artifact 自动打包 `deployment/memory/vision.npz` 并校验 SHA-256 指纹，支持可选 CUDA Graph 加速。
+
+```bash
+# 1) 离线构建逐帧 SigLIP FrameSample v1 历史特征库
+.venvs/groot/bin/python -m dobot_nexus.models.groot.memory.prepare \
+  --config examples/configs/train/groot_memory.yaml \
+  --device cuda:0 \
+  --override data.path=/path/to/lerobot_dataset \
+  --override data.memory_features=/path/to/memory_features \
+  --override data.memory_dataset_id=dataset_v1 \
+  --override model.memory.vision_checkpoint=/path/to/frozen_vision.npz
+
+# 2) 单卡或多卡 FSDP2 训练 GR00T-Memory
+bash examples/train.sh \
+  --python .venvs/groot/bin/python \
+  --config examples/configs/train/groot_memory.yaml \
+  --gpus 0,1 \
+  --run-name groot_memory_demo \
+  -- \
+  data.path=/path/to/lerobot_dataset \
+  data.memory_features=/path/to/memory_features \
+  data.memory_dataset_id=dataset_v1 \
+  model.checkpoint=/path/to/groot_n1d7_base \
+  model.backbone_path=/path/to/cosmos_reason2_2b \
+  model.memory.vision_checkpoint=/path/to/frozen_vision.npz
+
+# 3) 离线会话推理（自动加载 Artifact 内置 deployment/memory/vision.npz）
+.venvs/groot/bin/python -m dobot_nexus.models.groot.memory.infer \
+  --config examples/configs/infer/groot_memory.yaml \
+  --input /path/to/observation.npz \
+  --output actions.npz \
+  model.artifact=runs/groot_memory_demo/checkpoints/latest_deployment.txt
+
+# 4) 启动按连接隔离历史状态的 WebSocket 策略服务（默认 127.0.0.1:12021）
+MEMORY_ARTIFACT=runs/groot_memory_demo/checkpoints/latest_deployment.txt \
+.venvs/groot/bin/python -m dobot_nexus.models.groot.memory.server \
+  examples/configs/infer/groot_memory.yaml \
+  --host 127.0.0.1 \
+  --port 12021
+```
+
+---
+
+## 7. GR00T-RECAP 离线优势条件策略（ACP）
+
+`GrootReCapModel`（`dobot_nexus.models.groot.modeling_recap:GrootReCapModel`）复用平台公共 `dobot_nexus.algorithms.recap` 与 `modules/value/` 离线标注管线（GR00T 默认 `n_step: 40` 对应 `action_horizon: 40`，模板见 [`examples/configs/recap/groot_offline.yaml`](../examples/configs/recap/groot_offline.yaml)）：
+
+- **单次图像编码 + 左对齐双路提示词路由**：训练 batch 内 `Qwen3VLProcessor` 仅对相机图像编码一次，复用 `image_grid_thw` 展开条件提示词（追加 `\nAdvantage: positive` 或 `\nAdvantage: negative`），左填充对齐后按 `model.recap.unconditional_prob` 随机路由，不重复拷贝 `pixel_values`。
+- **严格保留词与归一化契约**：强制 `data.normalization: quantile`，并在 `formalize_language` 标点清理前拦截任务文本中的保留前缀 `Advantage:`。
+
+```bash
+# 1) 训练 GR00T-RECAP 条件策略（需提供 BC norm_stats.json 与离线优势标注目录）
+bash examples/train.sh \
+  --python .venvs/groot/bin/python \
+  --config examples/configs/train/groot_recap.yaml \
+  --gpus 0,1 \
+  --run-name groot_recap_demo \
+  -- \
+  data.path=/path/to/lerobot_v21_dataset \
+  data.norm_stats_path=/path/to/bc/deployment/assets/norm_stats.json \
+  data.recap.annotations=/path/to/recap_annotations \
+  model.checkpoint=/path/to/groot_bc_artifact_or_base
+
+# 2) 条件策略推理（通过 inference.recap.condition 切换 base / positive / negative）
+bash examples/infer.sh \
+  --python .venvs/groot/bin/python \
+  --model groot \
+  --config examples/configs/infer/groot_recap.yaml \
+  --artifact runs/groot_recap_demo/checkpoints/latest_deployment.txt \
+  --input /path/to/observation.npz \
+  --output actions_positive.npz \
+  -- \
+  inference.recap.condition=positive
+```
+
+---
+
+## 8. 后续 RLToken 扩展预留
+
+`GrootModel.encode_features()` 与 `Gr00tN1d7ActionHead.sample_actions_with_features()` 已暴露标准化的 `backbone_features`、`state_features` 与可选历史记忆编码输出，供后续 `GrootRLTokenModel` 接入隐空间瓶颈 Token 编码器与残差强化学习策略。

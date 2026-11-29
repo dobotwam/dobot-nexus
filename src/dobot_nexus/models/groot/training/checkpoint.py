@@ -106,6 +106,14 @@ def _separate_overlapping_weights(state, aliases):
                 previous_end = end
 
 
+def is_memory_key(key: str) -> bool:
+    stripped = strip_prefixes(key)
+    return (
+        stripped.startswith(("memory_encoder.", "action_head.memory_encoder."))
+        or ".memory_modulation." in stripped
+    )
+
+
 def load_groot_checkpoint(
     core_model,
     checkpoint=None,
@@ -113,11 +121,23 @@ def load_groot_checkpoint(
     backbone_path=None,
     select_layer=None,
     init_from_backbone_only=False,
+    allow_memory_initialization=False,
     mode="train",
 ):
     init_from_backbone_only = _bool(init_from_backbone_only, "init_from_backbone_only")
+    allow_memory_initialization = _bool(
+        allow_memory_initialization, "allow_memory_initialization"
+    )
     if init_from_backbone_only and mode != "train":
         raise ValueError("init_from_backbone_only is allowed only in train mode")
+    if allow_memory_initialization and mode != "train":
+        raise ValueError("allow_memory_initialization is allowed only in train mode")
+    if init_from_backbone_only and not allow_memory_initialization and any(
+        is_memory_key(k) for k in core_model.state_dict()
+    ):
+        raise ValueError(
+            "Backbone-only initialization of GR00T Memory requires memory_initialization='base'"
+        )
     if not checkpoint and not (init_from_backbone_only and backbone_path):
         raise ValueError("GR00T requires model.checkpoint or backbone-only training weights")
     expected = core_model.state_dict()
@@ -184,7 +204,13 @@ def load_groot_checkpoint(
             # positional embeddings and diffusion buffers.
             with torch.device("cpu"):
                 head = type(head)(head.config)
-        state.update({"action_head." + k: v for k, v in head.state_dict().items()})
+        state.update(
+            {
+                "action_head." + k: v
+                for k, v in head.state_dict().items()
+                if not is_memory_key("action_head." + k)
+            }
+        )
 
     # A safetensors writer may store just one name for a tied embedding / LM head.
     tied = defaultdict(list)
@@ -199,6 +225,24 @@ def load_groot_checkpoint(
                     if name in state and not torch.equal(source, state[name]):
                         raise RuntimeError(f"Tied GR00T weights disagree: {names}")
                     state[name] = source
+
+    fresh_memory = {key for key in expected if is_memory_key(key)}
+    missing_set = set(expected.keys()) - set(state.keys())
+    if missing_set and allow_memory_initialization and fresh_memory and missing_set == fresh_memory:
+        head = getattr(core_model, "action_head", None)
+        modules = []
+        if head is not None:
+            if getattr(head, "memory_encoder", None) is not None:
+                modules.append(head.memory_encoder)
+            for block in getattr(getattr(head, "model", None), "transformer_blocks", ()):
+                if getattr(block, "memory_modulation", None) is not None:
+                    modules.append(block.memory_modulation)
+        for module in modules:
+            module.to_empty(device="cpu")
+            module.reset_parameters()
+        initialized = core_model.state_dict()
+        state.update({key: initialized[key] for key in fresh_memory})
+
     missing = sorted(expected.keys() - state.keys())
     if missing:
         raise RuntimeError(f"Missing GR00T checkpoint keys: {', '.join(missing)}")
