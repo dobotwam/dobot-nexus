@@ -46,29 +46,31 @@
 
 ## 模型、范式与本体支持矩阵
 
-| 模型家族 | 训练范式 / 配方 | 模型 / Target | 训练能力 | 推理与服务 | 真机支持 | 当前状态 |
-| --- | --- | --- | --- | --- | --- | --- |
-| **VLA** | 行为克隆（BC） | **Pi0.5** (`Pi05Model`) | Local / Accelerate / FSDP2、EMA、DCP 续训 | 离线、HTTP、WS、Torch 推理（可选 CUDA Graph） | 双臂 14D、ATOM D 18D、ATOM W 0759 18D | **已实现（`v1.0`，CPU 契约已测）** |
-| **VLA** | 长时序记忆（Memory） | **Pi0.5-Memory** (`Pi05MemoryModel`) | 冻结视觉历史特征库 + BC 训练 | 按连接隔离历史会话的 WS 服务（`MemorySession`） | 双臂 14D | **已实现（`v1.0`，CPU 契约已测）** |
-| **VLA** | 离线 RL / ACP | **Pi0.5-RECAP** (`Pi05ReCapModel`) | 离线 Value（`Fusion`，独立 `.pt` 检查点）+ 优势标注 + 条件策略 | 条件策略 HTTP / WS 服务 | 双臂 14D | **已实现（`v1.0`，CPU 契约已测）** |
-| **VLA** | 行为克隆（BC） | **Pi0** (`Pi0Model`，state/action 各自 1–32 维) | Local / Accelerate / FSDP2、EMA、DCP 续训 | 离线、HTTP | — | **已实现（`v1.0`，CPU 契约已测）** |
-| **VLA** | 长时序记忆（Memory） | **Pi0-Memory** (`Pi0MemoryModel`，1–32 维) | 冻结 SigLIP 历史特征库（`pi0.memory.prepare`）+ BC 训练 | 按会话隔离历史推理（`MemorySession` / `pi0.memory.infer`） | — | **已实现（`v1.0`，CPU 契约已测）** |
-| **VLA** | 离线 RL / ACP | **Pi0-RECAP** (`Pi0ReCapModel`，1–32 维) | 离线 Value（`Fusion`，独立 `.pt` 检查点）+ 优势标注 + 条件策略 | 条件策略离线 / HTTP 服务 | — | **已实现（`v1.0`，CPU 契约已测）** |
-| **VLA** | 在线 RL | **Pi0.5 RLToken** | Token 重建、在线采集、Actor 与双 Critic | 冻结特征 Artifact 与 Actor | 需外部环境适配 | **已实现（`dev`，CPU 契约已测）** · [实现说明](docs/rltoken_implementation.md) · [配置示例](examples/configs/rltoken/) |
-| **WM** | 视频生成（T2V / I2V） | **Wan2.2**（建议先 `TI2V-5B`，再 `I2V-A14B`） | 规划 Flow Matching、LoRA / 双专家 | 规划先离线生成，再扩展异步任务服务 | — | **设计阶段**（[`docs/wm/`](docs/wm/README.md)） |
-| **WAM** | 动作条件动力学与世界-动作统一方向 | 具身 WM + 策略融合方向 | 规划动作条件预测与推演（规划器在外部） | WM 首版之后的长期演进方向 | — | **路线图** |
+Pi0.5 和 Pi0 均可分别设置公开状态维度 `model.state_dim` 和动作维度 `model.action_dim`。Pi0.5 的内部算子宽度 `model.model_action_dim` 默认为 32，须覆盖这两个维度。Pi0 的状态和动作各支持 1–32 维，内部宽度固定为 32 维。Pi0.5 将 34 维状态和 34 维动作映射到 64 维内部宽度的示例见 [KBD 抓取配方](examples/recipes/pi05_kbd_pick_0916_full34.yaml)。
 
-> **范围与验证说明**：表中 BC、Memory 与 RECAP 各 **VLA** 条目已在 `v1.0.0` 发布版中提供，**Pi0.5 RLToken** 则已在 `dev` 分支实现（`v1.0.0` 之后新增）；上述所有已实现 VLA 条目均有对应的 CI 快速 CPU 单元/契约测试覆盖（实际 GPU 训练、FSDP2 扩展、CUDA Graph 加速和真机任务成功率需在目标 GPU/硬件环境中验证；ATOM D 现场部署配置见 [`docs/robots/atom_d_inference.md`](docs/robots/atom_d_inference.md)）。**WM（Wan2.2）** 目前仅为 [`docs/wm/`](docs/wm/README.md) 下的架构与伪代码设计文档，尚未包含可运行的 WM CLI 或代码实现；**WAM** 为更长期的平台演进方向。
+| 家族 / 模型（`model.target`） | 范式与训练 | 推理与服务 | 真机 / 环境 | 当前状态 | 配置与文档 |
+| --- | --- | --- | --- | --- | --- |
+| VLA · **Pi0.5**<br>`Pi05Model` | 行为克隆（BC），支持本地或 Accelerate/FSDP2 训练、EMA 和 DCP 续训 | Torch 离线推理、HTTP 和 OpenPI WebSocket（WS），可选 CUDA Graph | 双臂 14D、ATOM D 18D、ATOM W 0759 18D | **已实现**（`v1.0.0`） | [训练](examples/configs/train/pi05.yaml) · [推理](examples/configs/infer/pi05.yaml) · [指南](docs/pi05_training.md) |
+| VLA · **Pi0.5-Memory**<br>`Pi05MemoryModel` | 长时序 BC，使用冻结 SigLIP 编码器生成的历史特征缓存 | Memory WS，每个连接使用独立的 `MemorySession` | 双臂 14D | **已实现**（`v1.0.0`） | [训练](examples/configs/train/pi05_memory.yaml) · [推理](examples/configs/infer/pi05_memory.yaml) · [Memory 指南](docs/pi05_memory.md) |
+| VLA · **Pi0.5-RECAP**<br>`Pi05ReCapModel` | 离线 RL。先训练 Fusion 价值模型（独立 `.pt` 检查点），再标注优势，最后训练以优势为条件的策略（ACP） | 条件策略支持离线推理、HTTP 和 OpenPI WS | 双臂 14D | **已实现**（`v1.0.0`） | [价值训练与标注](examples/configs/recap/pi05_offline.yaml) · [ACP 训练](examples/configs/train/pi05_recap.yaml) · [推理](examples/configs/infer/pi05_recap.yaml) · [RECAP 指南](docs/recap/README.md) |
+| VLA · **Pi0.5 RLToken**<br>`Pi05RLTokenModel`（第一阶段 Token 重建与 VLA 训练）<br>`RLTokenPolicy`（组合策略部署） | 在线 Actor–Critic 训练通过 RLinf/Ray 采集轨迹。残差 TD3 离线缓存冻结特征并预热 Actor 与双 Critic（`local`）。 | 离线推理、HTTP 和 Pi0.5 OpenPI WS | 双臂 14D 策略服务。在线采集使用外部 `RobotAgent` 或向量化仿真适配器。 | **已实现**（`dev`） | [第一阶段](examples/configs/rltoken/stage1_pi05.yaml) · [`rlt_ac_fixed_v1`](examples/configs/rltoken/stage2.yaml) · [`rlt_td3_residual_v1`](examples/configs/rltoken/td3_online.yaml) · [向量化仿真](examples/configs/rltoken/stage2_simulation.yaml)<br>[推理](examples/configs/infer/pi05_rltoken.yaml) · [实现说明](docs/rltoken_implementation.md) · [TD3 配方](docs/rltoken_td3_recipe.md) |
+| VLA · **Pi0**<br>`Pi0Model` | BC，支持本地或 Accelerate/FSDP2 训练、EMA 和 DCP 续训 | 离线推理和 HTTP | — | **已实现**（`v1.0.0`） | [训练](examples/configs/train/pi0.yaml) · [推理](examples/configs/infer/pi0.yaml) · [指南](docs/pi0_training.md) |
+| VLA · **Pi0-Memory**<br>`Pi0MemoryModel` | 长时序 BC，使用冻结 SigLIP 编码器生成的历史特征缓存 | 通过 `pi0.memory.infer` 离线推理，连续观测使用 `MemorySession` | — | **已实现**（`v1.0.0`） | [训练](examples/configs/train/pi0_memory.yaml) · [推理](examples/configs/infer/pi0_memory.yaml) · [Memory 组件说明](src/dobot_nexus/modules/memory/README.md) |
+| VLA · **Pi0-RECAP**<br>`Pi0ReCapModel` | 离线 RL，沿用 Pi0.5-RECAP 的 Fusion 价值训练、优势标注和 ACP 训练流程 | 条件策略支持离线推理和 HTTP | — | **已实现**（`v1.0.0`） | [价值训练与标注](examples/configs/recap/pi05_offline.yaml) · [ACP 训练](examples/configs/train/pi0_recap.yaml) · [推理](examples/configs/infer/pi0_recap.yaml) · [RECAP 指南](docs/recap/README.md) |
+| WM · **Wan2.2** | 规划使用 Flow Matching 和 LoRA 进行文生视频或图生视频训练，先接入 `TI2V-5B`，再接入双专家 `I2V-A14B` | 规划先支持离线生成，再提供异步任务服务 | — | **设计阶段** | [设计说明](docs/wm/README.md) · [伪代码](docs/wm/PSEUDOCODE.md) |
+| WAM · **世界-动作模型** | 规划以机器人状态和动作为条件预测动力学 | 规划通过离线推演评估预测效果。规划器独立于模型。 | — | **路线图** | [动作条件动力学规划](docs/wm/PLAN.md#7-生成服务与世界模型扩展) |
+
+> **验证范围。** CI 对所有已实现的 VLA 条目运行 CPU 单元测试和契约测试。GPU 训练、FSDP2 扩展性、CUDA Graph 加速效果、RLinf/Ray 实际运行和真机任务成功率需在目标硬件上验证。
 
 ### 数据格式与真机契约支持
 
-| 层级 | 支持范围 | 参考文档 |
+| 数据 / 本体 | 契约 | 配置与文档 |
 | --- | --- | --- |
-| **数据与转换** | 共享策略读取器支持 LeRobot v2.1（Parquet 内嵌 JPEG/PNG 或 Parquet + MP4，单数据集不混用），并将 v3 视频读取委托给上游 LeRobot；离线 RECAP 明确要求 LeRobot **v2.1** 元数据；Dobot 双臂 14D 采集 PKL → LeRobot v2.1 转换器（支持 BC、RECAP 成败/人工干预标签及 `extra_fields`） | [`docs/getting_started/02_data.md`](docs/getting_started/02_data.md)、[`data_processing/README.md`](data_processing/README.md) |
-| **Dobot 双臂 14D** | 元数据驱动维度的 Pi0.5 WebSocket 策略服务（`Pi05Model` / `Pi05ReCapModel` / `Pi05MemoryModel`）+ TCP v2（`msgpack` + HMAC-SHA256）机器人桥接 | [`examples/real_robot/dobot_dual_arm_14d/README.md`](examples/real_robot/dobot_dual_arm_14d/README.md) |
-| **ATOM D（18D）** | PC2 单机闭环双臂叠衣、Home-start、支持 `replay_seed` 同种子重算的异步预取换段（最多 4 行相对上一段末指令 ≤2° 过渡前缀，另含 4° 换段接缝与一致性检查；连接旧版服务时自动回退同步模式）与交互终端控制（`Enter` / `h` / `Ctrl+C`） | [`docs/robots/atom_d_inference.md`](docs/robots/atom_d_inference.md) |
-| **ATOM W 0759（18D）** | `atom18` 字段布局契约（`examples/real_robot/shared/layouts/atom18.json`）、哈希锁定的 SDK/URDF/增益表，并在接管控制前实时读取并校验 PC1 关节限位与标定，支持 `hold`/`policy` 头部模式 | [`examples/real_robot/atom_w_0759/README.md`](examples/real_robot/atom_w_0759/README.md) |
-| **ATOM DH（24D）** | 24 维硬件字段契约规范（与 18 维严格区分，禁止静默补零或截断） | [`docs/robots/atom_dh_24d.md`](docs/robots/atom_dh_24d.md) |
+| **数据集** | 共享读取器支持每个 LeRobot v2.1 数据集使用一种相机存储格式（Parquet 内嵌 JPEG/PNG 或 Parquet 搭配 MP4）。v3 视频通过上游 LeRobot 读取。离线 RECAP 要求 v2.1 元数据。14D 采集 PKL 转换器可生成用于 BC 的 v2.1 数据，并支持 RECAP 成败与人工干预标签及 `extra_fields`。 | [数据指南](docs/getting_started/02_data.md) · [PKL 转换器](data_processing/README.md) |
+| **Dobot 双臂 14D** | Pi0.5 WS 启动器按 Artifact 的模型目标选择协议。`Pi05Model`、`Pi05ReCapModel` 和 `RLTokenPolicy` 使用 OpenPI WS。`Pi05MemoryModel` 使用 Memory WS，每个连接独立维护历史。机器人桥接使用 TCP v2，以 `msgpack` 编码并通过 HMAC-SHA256 认证。 | [WS 启动器](examples/real_robot/start_policy_server.sh) · [真机部署](examples/real_robot/dobot_dual_arm_14d/README.md) · [XTrainer 14D BC 部署配方](examples/recipes/infer/pi05_xtrainer14.yaml) |
+| **ATOM D（18D）** | PC2 单机双臂闭环叠衣，支持 Home-start 和人工控制。异步换段时预取动作，并用同一种子重新推理（`replay_seed`）。 | [部署指南](docs/robots/atom_d_inference.md) |
+| **ATOM W 0759（18D）** | `atom18` 布局配套固定版本的 SDK、URDF 和增益表。接管控制前实时校验 PC1 关节限位与标定。头部模式为 `hold` 或 `policy`。 | [真机部署](examples/real_robot/atom_w_0759/README.md) · [18D 布局](examples/real_robot/shared/layouts/atom18.json) |
+| **ATOM DH（24D）** | 24 维硬件契约规定了字段顺序、单位以及适配器所需的 SDK 映射。 | [24D 字段规范](docs/robots/atom_dh_24d.md) |
 
 ---
 
