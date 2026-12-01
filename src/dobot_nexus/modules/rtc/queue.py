@@ -77,7 +77,7 @@ class ActionChunkQueue:
             raise ValueError(
                 f"delay_steps={delay_steps} out of bounds for chunk horizon {arr.shape[1]}."
             )
-        sliced = _slice_valid_prefix(arr, valid_mask, start=delay_steps)
+        sliced = slice_valid_action_prefix(arr, valid_mask, start=delay_steps)
         if sliced.shape[1] == 0:
             raise ValueError(
                 "ActionChunkQueue.replace received no valid executable action steps "
@@ -120,7 +120,7 @@ class ActionChunkQueue:
             )
             if consumed >= arr.shape[1]:
                 return False, consumed
-            sliced = _slice_valid_prefix(arr, valid_mask, start=consumed)
+            sliced = slice_valid_action_prefix(arr, valid_mask, start=consumed)
             if sliced.shape[1] == 0:
                 return False, consumed
             owned = np.array(sliced, dtype=np.float32, order="C", copy=True)
@@ -149,12 +149,13 @@ def _validate_mask(valid_mask: np.ndarray, expected_shape: tuple[int, int]) -> n
     return mask
 
 
-def _slice_valid_prefix(
+def slice_valid_action_prefix(
     arr: np.ndarray,
     valid_mask: np.ndarray | None,
     *,
-    start: int,
+    start: int = 0,
 ) -> np.ndarray:
+    """Return consecutive steps valid for every batch item from start onward."""
     sliced = arr[:, start:, :]
     if valid_mask is None:
         return sliced

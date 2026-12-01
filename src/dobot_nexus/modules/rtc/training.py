@@ -128,6 +128,19 @@ def prepare_rtc_flow_targets(
     )
 
 
+def _validated_loss_mask(loss_per_step: torch.Tensor, loss_mask: torch.Tensor) -> torch.Tensor:
+    if loss_per_step.ndim != 2:
+        raise ValueError(
+            f"loss_per_step must have shape [B,H], got {tuple(loss_per_step.shape)}."
+        )
+    if loss_mask.shape != loss_per_step.shape or loss_mask.dtype != torch.bool:
+        raise ValueError(
+            f"loss_mask must be bool{tuple(loss_per_step.shape)}, got "
+            f"{loss_mask.dtype}{tuple(loss_mask.shape)}."
+        )
+    return loss_mask.to(dtype=torch.float32)
+
+
 def masked_rtc_loss(
     loss_per_step: torch.Tensor,
     loss_mask: torch.Tensor,
@@ -142,16 +155,7 @@ def masked_rtc_loss(
     divided by ``world_size`` so DDP/FSDP gradient averaging matches unpartitioned
     effective-batch normalization.
     """
-    if loss_per_step.ndim != 2:
-        raise ValueError(
-            f"loss_per_step must have shape [B,H], got {tuple(loss_per_step.shape)}."
-        )
-    if loss_mask.shape != loss_per_step.shape or loss_mask.dtype != torch.bool:
-        raise ValueError(
-            f"loss_mask must be bool{tuple(loss_per_step.shape)}, got "
-            f"{loss_mask.dtype}{tuple(loss_mask.shape)}."
-        )
-    mask_f32 = loss_mask.to(dtype=torch.float32)
+    mask_f32 = _validated_loss_mask(loss_per_step, loss_mask)
     valid_count = mask_f32.sum()
     if float(valid_count.detach().cpu()) <= 0.0:
         raise ValueError("masked_rtc_loss requires at least one unmasked postfix action step.")
@@ -181,16 +185,7 @@ def reduce_masked_rtc_partitions(
     total_sum: torch.Tensor | None = None
     total_valid: torch.Tensor | None = None
     for loss_per_step, loss_mask in partitions:
-        if loss_per_step.ndim != 2:
-            raise ValueError(
-                f"loss_per_step must have shape [B,H], got {tuple(loss_per_step.shape)}."
-            )
-        if loss_mask.shape != loss_per_step.shape or loss_mask.dtype != torch.bool:
-            raise ValueError(
-                f"loss_mask must be bool{tuple(loss_per_step.shape)}, got "
-                f"{loss_mask.dtype}{tuple(loss_mask.shape)}."
-            )
-        mask_f32 = loss_mask.to(dtype=torch.float32)
+        mask_f32 = _validated_loss_mask(loss_per_step, loss_mask)
         part_sum = (loss_per_step.float() * mask_f32).sum()
         part_valid = mask_f32.sum()
         total_sum = part_sum if total_sum is None else (total_sum + part_sum)

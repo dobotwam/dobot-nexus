@@ -6,6 +6,8 @@ import math
 
 import numpy as np
 
+from dobot_nexus.core.contracts import PolicyOutput, RTCGuidanceOptions
+
 from .configuration import PREFIX_SCHEDULES
 
 
@@ -32,23 +34,14 @@ def numpy_prefix_weights(
     end = min(int(execution_horizon), int(action_horizon))
     start = min(int(inference_delay), end)
     weights = np.zeros(action_horizon, dtype=np.float32)
-    if end == 0:
-        return weights
-    if normalized_schedule == "zeros":
-        if start > 0:
-            weights[:start] = 1.0
-        return weights
+    weights[:start] = 1.0
     if normalized_schedule == "ones":
-        weights[:end] = 1.0
-        return weights
-    if start > 0:
-        weights[:start] = 1.0
-    transition_len = end - start
-    if transition_len > 0:
-        lin = np.linspace(1.0, 0.0, transition_len + 2, dtype=np.float64)[1:-1]
+        weights[start:end] = 1.0
+    elif normalized_schedule != "zeros" and end > start:
+        lin = np.linspace(1.0, 0.0, end - start + 2, dtype=np.float64)[1:-1]
         if normalized_schedule == "exp":
             lin = lin * np.expm1(lin) / (math.e - 1.0)
-        weights[start:end] = lin.astype(np.float32)
+        weights[start:end] = lin
     return weights
 
 
@@ -94,3 +87,20 @@ def blend_action_chunks(
         w_slice * prefix[:, :eff_horizon, :] + (1.0 - w_slice) * result[:, :eff_horizon, :]
     )
     return np.ascontiguousarray(result, dtype=np.float32)
+
+
+def apply_rtc_blend(output: PolicyOutput, rtc: RTCGuidanceOptions, action_horizon: int) -> None:
+    """Blend a decoded model output and record the effective RTC settings."""
+    horizon = min(rtc.execution_horizon or max(rtc.inference_delay + 8, 10), action_horizon)
+    output.actions = blend_action_chunks(
+        output.actions,
+        rtc.prefix_actions,
+        inference_delay=rtc.inference_delay,
+        execution_horizon=horizon,
+        schedule=rtc.prefix_schedule,
+    )
+    output.aux["rtc"] = {
+        "mode": "blend",
+        "inference_delay": rtc.inference_delay,
+        "execution_horizon": horizon,
+    }

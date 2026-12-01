@@ -18,13 +18,13 @@ from dobot_nexus.models.pi0.configuration_pi0 import Pi0Config, restore_token_li
 from dobot_nexus.models.pi0.data_adapter_pi0 import Pi0DataAdapter
 from dobot_nexus.models.pi0.training import load_core_checkpoint, load_core_source
 from dobot_nexus.modules.rtc import (
-    blend_action_chunks,
     guided_denoise_step,
     masked_rtc_loss,
     restore_artifact_rtc_config,
     rtc_training_metrics,
     sample_inference_delays,
 )
+from dobot_nexus.modules.rtc.blending import apply_rtc_blend
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -204,6 +204,30 @@ class Pi0Model(BaseVLAModule):
     def _sampling_kwargs(self, encoded):
         return getattr(encoded, "model_kwargs", {})
 
+    def _prepare_sampling_inputs(self, observation, options, device, *, guided=False):
+        encoded = self.adapter.move_encoded(self.adapter.encode_observation(observation), device)
+        generator = None
+        if options.seed is not None:
+            generator = torch.Generator(device=device).manual_seed(int(options.seed))
+        noise = options.noise
+        if noise is not None:
+            noise = torch.as_tensor(noise, device=device, dtype=torch.float32)
+            if guided and noise.is_inference():
+                noise = noise.clone()
+            if noise.ndim == 2:
+                noise = noise[None]
+            expected_noise = (
+                observation.batch_size,
+                self.pi0_config.action_horizon,
+                self.pi0_config.model_action_dim,
+            )
+            if tuple(noise.shape) != expected_noise:
+                raise ValueError(
+                    f"Pi0 noise must have shape {expected_noise} or "
+                    f"{expected_noise[1:]}, got {tuple(noise.shape)}."
+                )
+        return encoded, generator, noise
+
     def predict_action_chunk(
         self,
         observation: ObservationBatch,
@@ -238,46 +262,21 @@ class Pi0Model(BaseVLAModule):
 
         if rtc_mode == "guided" and rtc is not None:
             with torch.inference_mode(False), torch.no_grad():
-                encoded = self.adapter.move_encoded(
-                    self.adapter.encode_observation(observation), parameter.device
+                encoded, generator, noise = self._prepare_sampling_inputs(
+                    observation, options, parameter.device, guided=True
                 )
-                generator = None
-                if options.seed is not None:
-                    generator = torch.Generator(device=parameter.device)
-                    generator.manual_seed(int(options.seed))
-                noise = options.noise
-                if noise is not None:
-                    noise = torch.as_tensor(noise, device=parameter.device, dtype=torch.float32)
-                    if noise.is_inference():
-                        noise = noise.clone()
-                    if noise.ndim == 2:
-                        noise = noise[None]
-                    expected_noise = (
-                        observation.batch_size,
-                        self.pi0_config.action_horizon,
-                        self.pi0_config.model_action_dim,
-                    )
-                    if tuple(noise.shape) != expected_noise:
-                        raise ValueError(
-                            f"Pi0 noise must have shape {expected_noise} or "
-                            f"{expected_noise[1:]}, got {tuple(noise.shape)}."
-                        )
                 started = time.perf_counter()
                 sample_kwargs: dict[str, object] = {
                     "num_steps": num_steps,
                     "noise": noise,
                     "rng": generator,
                 }
-                model_kwargs = self._sampling_kwargs(encoded)
+                model_kwargs = self._sampling_kwargs(encoded) or {}
                 prefix_tensor, valid_len = self.adapter.encode_prefix_actions(
                     rtc.prefix_actions, encoded.raw_state, parameter.device
                 )
                 exec_horizon = min(
-                    int(
-                        rtc.execution_horizon
-                        if rtc.execution_horizon is not None
-                        else max(int(rtc.inference_delay) + 8, 10)
-                    ),
+                    rtc.execution_horizon or max(rtc.inference_delay + 8, 10),
                     valid_len,
                     self.pi0_config.action_horizon,
                 )
@@ -302,51 +301,25 @@ class Pi0Model(BaseVLAModule):
                     dtype=compute_dtype,
                     enabled=autocast_enabled,
                 ):
-                    if model_kwargs:
-                        actions = self.core_model.sample_actions(
-                            encoded.observation, **sample_kwargs, **model_kwargs
-                        )
-                    else:
-                        actions = self.core_model.sample_actions(
-                            encoded.observation, **sample_kwargs
-                        )
+                    actions = self.core_model.sample_actions(
+                        encoded.observation, **sample_kwargs, **model_kwargs
+                    )
             rtc_aux = {
                 "mode": "guided",
                 "inference_delay": eff_delay,
                 "execution_horizon": exec_horizon,
             }
         else:
-            encoded = self.adapter.move_encoded(
-                self.adapter.encode_observation(observation), parameter.device
+            encoded, generator, noise = self._prepare_sampling_inputs(
+                observation, options, parameter.device
             )
-            generator = None
-            if options.seed is not None:
-                generator = torch.Generator(device=parameter.device)
-                generator.manual_seed(int(options.seed))
-            noise = options.noise
-            if noise is not None:
-                # Match the core's generated FP32 noise. Weight storage precision
-                # must not quantize supplied noise or the Euler integration state.
-                noise = torch.as_tensor(noise, device=parameter.device, dtype=torch.float32)
-                if noise.ndim == 2:
-                    noise = noise[None]
-                expected_noise = (
-                    observation.batch_size,
-                    self.pi0_config.action_horizon,
-                    self.pi0_config.model_action_dim,
-                )
-                if tuple(noise.shape) != expected_noise:
-                    raise ValueError(
-                        f"Pi0 noise must have shape {expected_noise} or {expected_noise[1:]}, "
-                        f"got {tuple(noise.shape)}."
-                    )
             started = time.perf_counter()
             sample_kwargs = {
                 "num_steps": num_steps,
                 "noise": noise,
                 "rng": generator,
             }
-            model_kwargs = self._sampling_kwargs(encoded)
+            model_kwargs = self._sampling_kwargs(encoded) or {}
             if rtc_mode == "prefix" and rtc is not None:
                 prefix_tensor, valid_len = self.adapter.encode_prefix_actions(
                     rtc.prefix_actions, encoded.raw_state, parameter.device
@@ -361,14 +334,9 @@ class Pi0Model(BaseVLAModule):
                 dtype=compute_dtype,
                 enabled=autocast_enabled,
             ):
-                if model_kwargs:
-                    actions = self.core_model.sample_actions(
-                        encoded.observation, **sample_kwargs, **model_kwargs
-                    )
-                else:
-                    actions = self.core_model.sample_actions(
-                        encoded.observation, **sample_kwargs
-                    )
+                actions = self.core_model.sample_actions(
+                    encoded.observation, **sample_kwargs, **model_kwargs
+                )
 
         total_ms = (time.perf_counter() - started) * 1000.0
         aux: dict[str, object] = {"raw_state": encoded.raw_state, "timing": {"total_ms": total_ms}}
@@ -376,26 +344,7 @@ class Pi0Model(BaseVLAModule):
             aux["rtc"] = rtc_aux
         output = self.adapter.decode_actions(actions, aux=aux)
         if rtc_mode == "blend" and rtc is not None:
-            exec_horizon = min(
-                int(
-                    rtc.execution_horizon
-                    if rtc.execution_horizon is not None
-                    else max(int(rtc.inference_delay) + 8, 10)
-                ),
-                self.pi0_config.action_horizon,
-            )
-            output.actions = blend_action_chunks(
-                output.actions,
-                rtc.prefix_actions,
-                inference_delay=rtc.inference_delay,
-                execution_horizon=exec_horizon,
-                schedule=rtc.prefix_schedule,
-            )
-            output.aux["rtc"] = {
-                "mode": "blend",
-                "inference_delay": int(rtc.inference_delay),
-                "execution_horizon": exec_horizon,
-            }
+            apply_rtc_blend(output, rtc, self.pi0_config.action_horizon)
         return output
 
     @property

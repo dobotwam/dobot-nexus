@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -12,6 +13,37 @@ from dobot_nexus.core.rl_contracts import RLFeatureSpec as RLFeatureSpec
 
 RTC_MODES = ("off", "auto", "prefix", "guided", "blend")
 RTC_SCHEDULES = ("exp", "linear", "ones", "zeros")
+
+
+def _require_int(value: Any, name: str, *, minimum: int = 0) -> int:
+    if type(value) is not int or value < minimum:
+        bound = "positive" if minimum == 1 else f">= {minimum}"
+        raise ValueError(f"{name} must be an integer {bound}, got {value!r}.")
+    return value
+
+
+def _require_float(
+    value: Any, name: str, *, minimum: float | None = None, positive: bool = False
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"{name} must be a float, got {value!r}.")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite, got {value!r}.")
+    if positive and result <= 0:
+        raise ValueError(f"{name} must be positive, got {value!r}.")
+    if minimum is not None and result < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value!r}.")
+    return result
+
+
+def _require_choice(value: Any, name: str, choices: tuple[str, ...]) -> str:
+    # PyYAML parses an unquoted 'off' as False.
+    if value is False and "off" in choices:
+        return "off"
+    if isinstance(value, str) and value.lower() in choices:
+        return value.lower()
+    raise ValueError(f"{name} must be one of {choices}, got {value!r}.")
 
 
 def _as_numpy(value: Any) -> np.ndarray:
@@ -147,57 +179,19 @@ class RTCGuidanceOptions:
     max_guidance_weight: float = 10.0
 
     def __post_init__(self) -> None:
-        # PyYAML parses unquoted `off` as boolean False; normalize it like runtime.autocast.
-        raw_mode = "off" if self.mode is False else self.mode
-        if isinstance(raw_mode, bool) or not isinstance(raw_mode, str):
-            raise ValueError(
-                f"RTCGuidanceOptions.mode must be one of {RTC_MODES}, got {self.mode!r}."
-            )
-        normalized_mode = raw_mode.lower()
-        if normalized_mode not in RTC_MODES:
-            raise ValueError(
-                f"RTCGuidanceOptions.mode must be one of {RTC_MODES}, got {self.mode!r}."
-            )
-        object.__setattr__(self, "mode", normalized_mode)
-
-        if isinstance(self.prefix_schedule, bool) or not isinstance(self.prefix_schedule, str):
-            raise ValueError(
-                f"RTCGuidanceOptions.prefix_schedule must be one of {RTC_SCHEDULES}, "
-                f"got {self.prefix_schedule!r}."
-            )
-        normalized_schedule = self.prefix_schedule.lower()
-        if normalized_schedule not in RTC_SCHEDULES:
-            raise ValueError(
-                f"RTCGuidanceOptions.prefix_schedule must be one of {RTC_SCHEDULES}, "
-                f"got {self.prefix_schedule!r}."
-            )
-        object.__setattr__(self, "prefix_schedule", normalized_schedule)
-
-        if type(self.inference_delay) is not int or self.inference_delay < 0:
-            raise ValueError(
-                "RTCGuidanceOptions.inference_delay must be a non-negative integer, "
-                f"got {self.inference_delay!r}."
-            )
-        if self.execution_horizon is not None and (
-            type(self.execution_horizon) is not int or self.execution_horizon <= 0
-        ):
-            raise ValueError(
-                "RTCGuidanceOptions.execution_horizon must be a positive integer when set, "
-                f"got {self.execution_horizon!r}."
-            )
-        if isinstance(self.max_guidance_weight, bool) or not isinstance(
-            self.max_guidance_weight, int | float | np.floating
-        ):
-            raise ValueError(
-                "RTCGuidanceOptions.max_guidance_weight must be a positive float, "
-                f"got {self.max_guidance_weight!r}."
-            )
-        weight = float(self.max_guidance_weight)
-        if not np.isfinite(weight) or weight <= 0.0:
-            raise ValueError(
-                "RTCGuidanceOptions.max_guidance_weight must be finite and positive, "
-                f"got {self.max_guidance_weight!r}."
-            )
+        mode = _require_choice(self.mode, "RTCGuidanceOptions.mode", RTC_MODES)
+        schedule = _require_choice(
+            self.prefix_schedule, "RTCGuidanceOptions.prefix_schedule", RTC_SCHEDULES
+        )
+        _require_int(self.inference_delay, "RTCGuidanceOptions.inference_delay")
+        if self.execution_horizon is not None:
+            _require_int(self.execution_horizon, "RTCGuidanceOptions.execution_horizon", minimum=1)
+        weight = self.max_guidance_weight
+        if isinstance(weight, np.floating):
+            weight = float(weight)
+        weight = _require_float(weight, "RTCGuidanceOptions.max_guidance_weight", positive=True)
+        object.__setattr__(self, "mode", mode)
+        object.__setattr__(self, "prefix_schedule", schedule)
         object.__setattr__(self, "max_guidance_weight", weight)
 
         if self.prefix_actions is not None:

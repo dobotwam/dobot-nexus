@@ -2,57 +2,43 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from typing import Any
 
+from dobot_nexus.core.contracts import (
+    RTC_MODES,
+    RTC_SCHEDULES,
+    _require_choice,
+    _require_float,
+    _require_int,
+)
+
+INFER_RTC_MODES = RTC_MODES
+PREFIX_SCHEDULES = RTC_SCHEDULES
 DELAY_DISTRIBUTIONS = ("exp", "uniform", "constant")
-INFER_RTC_MODES = ("off", "auto", "prefix", "guided", "blend")
-PREFIX_SCHEDULES = ("exp", "linear", "ones", "zeros")
-
-_TRAIN_KEYS = frozenset(
-    {"enabled", "max_delay", "delay_distribution", "exp_decay", "zero_delay_prob"}
-)
-_INFER_KEYS = frozenset(
-    {
-        "enabled",
-        "mode",
-        "inference_delay",
-        "execution_horizon",
-        "prefix_schedule",
-        "max_guidance_weight",
-        "control_hz",
-        "delay_percentile",
-        "delay_margin_steps",
-        "max_delay_steps",
-        "async_execution",
-        "prefetch_threshold",
-    }
-)
 
 
-def _require_bool(value: Any, *, name: str) -> bool:
+def _require_bool(value: Any, name: str) -> bool:
     if type(value) is not bool:
         raise ValueError(f"{name} must be a boolean, got {value!r}.")
     return value
 
 
-def _require_int(value: Any, *, name: str, minimum: int = 0) -> int:
-    if type(value) is not int or value < minimum:
-        bound = "positive" if minimum == 1 else f">= {minimum}"
-        raise ValueError(f"{name} must be an integer {bound}, got {value!r}.")
-    return value
-
-
-def _require_float(value: Any, *, name: str, minimum: float | None = None) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ValueError(f"{name} must be a float, got {value!r}.")
-    result = float(value)
-    if not math.isfinite(result):
-        raise ValueError(f"{name} must be finite, got {value!r}.")
-    if minimum is not None and result < minimum:
-        raise ValueError(f"{name} must be >= {minimum}, got {value!r}.")
+def _from_mapping(cls, raw, action_horizon, *, label, name):
+    if raw is None:
+        result = cls()
+    elif isinstance(raw, cls):
+        result = raw
+    elif isinstance(raw, Mapping):
+        unknown = sorted(set(raw) - {field.name for field in fields(cls)})
+        if unknown:
+            raise ValueError(f"Unknown {label} RTC configuration keys: {unknown}.")
+        result = cls(**raw)
+    else:
+        raise TypeError(f"{name} configuration must be a mapping, got {type(raw)!r}.")
+    if action_horizon is not None:
+        result.validate_horizon(action_horizon)
     return result
 
 
@@ -67,29 +53,19 @@ class TrainRTCConfig:
     zero_delay_prob: float = 0.2
 
     def __post_init__(self) -> None:
-        _require_bool(self.enabled, name="rtc.enabled")
-        _require_int(self.max_delay, name="rtc.max_delay", minimum=0)
-        if isinstance(self.delay_distribution, bool) or not isinstance(
-            self.delay_distribution, str
-        ):
-            raise ValueError(
-                f"rtc.delay_distribution must be one of {DELAY_DISTRIBUTIONS}, "
-                f"got {self.delay_distribution!r}."
-            )
-        dist = self.delay_distribution.lower()
-        if dist not in DELAY_DISTRIBUTIONS:
-            raise ValueError(
-                f"rtc.delay_distribution must be one of {DELAY_DISTRIBUTIONS}, "
-                f"got {self.delay_distribution!r}."
-            )
+        _require_bool(self.enabled, "rtc.enabled")
+        _require_int(self.max_delay, "rtc.max_delay")
+        dist = _require_choice(
+            self.delay_distribution, "rtc.delay_distribution", DELAY_DISTRIBUTIONS
+        )
         object.__setattr__(self, "delay_distribution", dist)
-        decay = _require_float(self.exp_decay, name="rtc.exp_decay", minimum=0.0)
+        decay = _require_float(self.exp_decay, "rtc.exp_decay", minimum=0.0)
         if dist == "exp" and decay <= 0.0:
             raise ValueError(
                 f"rtc.exp_decay must be positive when distribution='exp', got {decay}."
             )
         object.__setattr__(self, "exp_decay", decay)
-        zero_prob = _require_float(self.zero_delay_prob, name="rtc.zero_delay_prob", minimum=0.0)
+        zero_prob = _require_float(self.zero_delay_prob, "rtc.zero_delay_prob", minimum=0.0)
         if zero_prob >= 1.0 and self.enabled and self.max_delay > 0:
             raise ValueError(
                 "rtc.zero_delay_prob must be in [0.0, 1.0) when RTC training is enabled with "
@@ -100,7 +76,7 @@ class TrainRTCConfig:
         object.__setattr__(self, "zero_delay_prob", zero_prob)
 
     def validate_horizon(self, action_horizon: int) -> None:
-        horizon = _require_int(action_horizon, name="action_horizon", minimum=1)
+        horizon = _require_int(action_horizon, "action_horizon", minimum=1)
         if self.enabled and self.max_delay >= horizon:
             raise ValueError(
                 f"rtc.max_delay ({self.max_delay}) must be strictly less than "
@@ -114,20 +90,7 @@ class TrainRTCConfig:
         *,
         action_horizon: int | None = None,
     ) -> TrainRTCConfig:
-        if isinstance(raw, cls):
-            result = raw
-        elif raw is None:
-            result = cls()
-        elif isinstance(raw, Mapping):
-            unknown = sorted(set(raw) - _TRAIN_KEYS)
-            if unknown:
-                raise ValueError(f"Unknown training RTC configuration keys: {unknown}.")
-            result = cls(**dict(raw))
-        else:
-            raise TypeError(f"rtc configuration must be a mapping, got {type(raw)!r}.")
-        if action_horizon is not None:
-            result.validate_horizon(action_horizon)
-        return result
+        return _from_mapping(cls, raw, action_horizon, label="training", name="rtc")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -151,89 +114,49 @@ class InferRTCConfig:
     prefetch_threshold: int | None = None
 
     def __post_init__(self) -> None:
-        _require_bool(self.enabled, name="inference.rtc.enabled")
-        _require_bool(self.async_execution, name="inference.rtc.async_execution")
-        # PyYAML parses unquoted `mode: off` as boolean False; handle like runtime.autocast.
-        raw_mode = "off" if self.mode is False else self.mode
-        if isinstance(raw_mode, bool) or not isinstance(raw_mode, str):
-            raise ValueError(
-                f"inference.rtc.mode must be one of {INFER_RTC_MODES}, got {self.mode!r}."
-            )
-        mode = raw_mode.lower()
-        if mode not in INFER_RTC_MODES:
-            raise ValueError(
-                f"inference.rtc.mode must be one of {INFER_RTC_MODES}, got {self.mode!r}."
-            )
+        _require_bool(self.enabled, "inference.rtc.enabled")
+        _require_bool(self.async_execution, "inference.rtc.async_execution")
+        mode = _require_choice(self.mode, "inference.rtc.mode", INFER_RTC_MODES)
+        schedule = _require_choice(
+            self.prefix_schedule, "inference.rtc.prefix_schedule", PREFIX_SCHEDULES
+        )
         object.__setattr__(self, "mode", mode)
-
-        if isinstance(self.prefix_schedule, bool) or not isinstance(self.prefix_schedule, str):
-            raise ValueError(
-                f"inference.rtc.prefix_schedule must be one of {PREFIX_SCHEDULES}, "
-                f"got {self.prefix_schedule!r}."
-            )
-        schedule = self.prefix_schedule.lower()
-        if schedule not in PREFIX_SCHEDULES:
-            raise ValueError(
-                f"inference.rtc.prefix_schedule must be one of {PREFIX_SCHEDULES}, "
-                f"got {self.prefix_schedule!r}."
-            )
         object.__setattr__(self, "prefix_schedule", schedule)
 
         if self.inference_delay is not None:
-            _require_int(self.inference_delay, name="inference.rtc.inference_delay", minimum=0)
-        _require_int(self.execution_horizon, name="inference.rtc.execution_horizon", minimum=1)
+            _require_int(self.inference_delay, "inference.rtc.inference_delay")
+        _require_int(self.execution_horizon, "inference.rtc.execution_horizon", minimum=1)
         weight = _require_float(
-            self.max_guidance_weight, name="inference.rtc.max_guidance_weight"
+            self.max_guidance_weight, "inference.rtc.max_guidance_weight", positive=True
         )
-        if weight <= 0.0:
-            raise ValueError(
-                "inference.rtc.max_guidance_weight must be positive, "
-                f"got {self.max_guidance_weight!r}."
-            )
+        hz = _require_float(self.control_hz, "inference.rtc.control_hz", positive=True)
         object.__setattr__(self, "max_guidance_weight", weight)
-
-        hz = _require_float(self.control_hz, name="inference.rtc.control_hz")
-        if hz <= 0.0:
-            raise ValueError(f"inference.rtc.control_hz must be positive, got {self.control_hz!r}.")
         object.__setattr__(self, "control_hz", hz)
-
-        pct = _require_float(
-            self.delay_percentile, name="inference.rtc.delay_percentile", minimum=0.0
-        )
+        pct = _require_float(self.delay_percentile, "inference.rtc.delay_percentile", minimum=0.0)
         if pct > 1.0:
             raise ValueError(f"inference.rtc.delay_percentile must be in [0, 1], got {pct}.")
         object.__setattr__(self, "delay_percentile", pct)
 
-        _require_int(self.delay_margin_steps, name="inference.rtc.delay_margin_steps", minimum=0)
+        _require_int(self.delay_margin_steps, "inference.rtc.delay_margin_steps")
         if self.max_delay_steps is not None:
-            _require_int(self.max_delay_steps, name="inference.rtc.max_delay_steps", minimum=0)
+            _require_int(self.max_delay_steps, "inference.rtc.max_delay_steps")
         if self.prefetch_threshold is not None:
-            _require_int(
-                self.prefetch_threshold, name="inference.rtc.prefetch_threshold", minimum=1
-            )
+            _require_int(self.prefetch_threshold, "inference.rtc.prefetch_threshold", minimum=1)
 
     def validate_horizon(self, action_horizon: int) -> None:
-        horizon = _require_int(action_horizon, name="action_horizon", minimum=1)
-        if self.enabled:
-            if self.inference_delay is not None and self.inference_delay >= horizon:
+        horizon = _require_int(action_horizon, "action_horizon", minimum=1)
+        if not self.enabled:
+            return
+        if self.execution_horizon > horizon:
+            raise ValueError(
+                f"inference.rtc.execution_horizon ({self.execution_horizon}) cannot exceed "
+                f"action_horizon ({horizon})."
+            )
+        for name in ("inference_delay", "max_delay_steps", "prefetch_threshold"):
+            value = getattr(self, name)
+            if value is not None and value >= horizon:
                 raise ValueError(
-                    f"inference.rtc.inference_delay ({self.inference_delay}) must be < "
-                    f"action_horizon ({horizon})."
-                )
-            if self.execution_horizon > horizon:
-                raise ValueError(
-                    f"inference.rtc.execution_horizon ({self.execution_horizon}) cannot exceed "
-                    f"action_horizon ({horizon})."
-                )
-            if self.max_delay_steps is not None and self.max_delay_steps >= horizon:
-                raise ValueError(
-                    f"inference.rtc.max_delay_steps ({self.max_delay_steps}) must be < "
-                    f"action_horizon ({horizon})."
-                )
-            if self.prefetch_threshold is not None and self.prefetch_threshold >= horizon:
-                raise ValueError(
-                    f"inference.rtc.prefetch_threshold ({self.prefetch_threshold}) must be < "
-                    f"action_horizon ({horizon})."
+                    f"inference.rtc.{name} ({value}) must be < action_horizon ({horizon})."
                 )
 
     @classmethod
@@ -243,20 +166,7 @@ class InferRTCConfig:
         *,
         action_horizon: int | None = None,
     ) -> InferRTCConfig:
-        if isinstance(raw, cls):
-            result = raw
-        elif raw is None:
-            result = cls()
-        elif isinstance(raw, Mapping):
-            unknown = sorted(set(raw) - _INFER_KEYS)
-            if unknown:
-                raise ValueError(f"Unknown inference RTC configuration keys: {unknown}.")
-            result = cls(**dict(raw))
-        else:
-            raise TypeError(f"inference.rtc configuration must be a mapping, got {type(raw)!r}.")
-        if action_horizon is not None:
-            result.validate_horizon(action_horizon)
-        return result
+        return _from_mapping(cls, raw, action_horizon, label="inference", name="inference.rtc")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

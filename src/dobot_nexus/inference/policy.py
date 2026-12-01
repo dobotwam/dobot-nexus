@@ -225,9 +225,7 @@ class InferencePolicy:
         native = self._native_rtc_modes()
         if mode == "auto":
             return native[0] if native else "blend"
-        if mode == "blend":
-            return "blend"
-        if mode in native:
+        if mode == "blend" or mode in native:
             return mode
         raise ValueError(
             f"Model {self.spec.model_name!r} does not support native RTC mode={mode!r}; "
@@ -261,13 +259,9 @@ class InferencePolicy:
         *,
         batch_size: int,
     ) -> tuple[RTCGuidanceOptions | None, str]:
-        if explicit_rtc is None:
-            return None, "off"
-        if explicit_rtc.mode == "off" or explicit_rtc.prefix_actions is None:
+        if explicit_rtc is None or not explicit_rtc.active:
             return None, "off"
         prefix = explicit_rtc.prefix_actions
-        if prefix.shape[1] == 0:
-            return None, "off"
         if prefix.shape[2] != self.spec.action_dim:
             raise ValueError(
                 f"RTC prefix_actions expects action_dim={self.spec.action_dim}, "
@@ -283,8 +277,6 @@ class InferencePolicy:
                 f"RTC inference_delay ({explicit_rtc.inference_delay}) must be < "
                 f"action_horizon ({self.spec.action_horizon})."
             )
-        if prefix.shape[1] > self.spec.action_horizon:
-            prefix = prefix[:, : self.spec.action_horizon, :]
         requested = (
             self.rtc_config.mode
             if explicit_rtc.mode == "auto" and self.rtc_config.enabled
@@ -299,13 +291,11 @@ class InferencePolicy:
                 else min(self.spec.action_horizon, max(explicit_rtc.inference_delay + 8, 10))
             )
         exec_horizon = min(int(exec_horizon), int(self.spec.action_horizon))
-        resolved = RTCGuidanceOptions(
+        resolved = replace(
+            explicit_rtc,
             mode=resolved_mode,
-            prefix_actions=prefix,
-            inference_delay=explicit_rtc.inference_delay,
+            prefix_actions=prefix[:, : self.spec.action_horizon],
             execution_horizon=exec_horizon,
-            prefix_schedule=explicit_rtc.prefix_schedule,
-            max_guidance_weight=explicit_rtc.max_guidance_weight,
         )
         return resolved, resolved_mode
 

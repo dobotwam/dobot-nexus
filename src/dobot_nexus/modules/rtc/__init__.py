@@ -18,7 +18,7 @@ from .configuration import (
     restore_artifact_rtc_config,
 )
 from .latency import LatencyTracker
-from .queue import ActionChunkQueue
+from .queue import ActionChunkQueue, slice_valid_action_prefix
 
 _GUIDANCE_EXPORTS = frozenset(
     {
@@ -64,6 +64,7 @@ __all__ = [
     "restore_artifact_rtc_config",
     "rtc_training_metrics",
     "sample_inference_delays",
+    "slice_valid_action_prefix",
 ]
 
 

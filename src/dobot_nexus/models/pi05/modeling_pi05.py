@@ -18,12 +18,12 @@ from dobot_nexus.models.pi05.data_adapter_pi05 import Pi05DataAdapter
 from dobot_nexus.models.pi05.torch_core.source import load_core_source
 from dobot_nexus.models.pi05.training import load_core_checkpoint
 from dobot_nexus.modules.rtc import (
-    blend_action_chunks,
     guided_denoise_step,
     masked_rtc_loss,
     rtc_training_metrics,
     sample_inference_delays,
 )
+from dobot_nexus.modules.rtc.blending import apply_rtc_blend
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -209,6 +209,34 @@ class Pi05Model(BaseVLAModule):
             },
         )
 
+    def _prepare_sampling_inputs(self, observation, options, device, *, guided=False):
+        encoded = self.adapter.move_encoded(self.adapter.encode_observation(observation), device)
+        generator = None
+        if options.seed is not None:
+            generator = torch.Generator(device=device).manual_seed(int(options.seed))
+        noise = options.noise
+        if noise is not None:
+            noise = torch.as_tensor(
+                noise,
+                device=device,
+                dtype=getattr(self.core_model, "sampling_noise_dtype", torch.float32),
+            )
+            if guided and noise.is_inference():
+                noise = noise.clone()
+            if noise.ndim == 2:
+                noise = noise[None]
+            expected_noise = (
+                observation.batch_size,
+                self.pi05_config.action_horizon,
+                self.pi05_config.model_action_dim,
+            )
+            if tuple(noise.shape) != expected_noise:
+                raise ValueError(
+                    f"Pi0.5 Torch noise must have shape {expected_noise} or "
+                    f"{expected_noise[1:]}, got {tuple(noise.shape)}."
+                )
+        return encoded, generator, noise
+
     def predict_action_chunk(
         self,
         observation: ObservationBatch,
@@ -241,44 +269,15 @@ class Pi05Model(BaseVLAModule):
             # Disable any caller-level torch.inference_mode() before constructing
             # observation, KV-cache, noise, or prefix tensors used by autograd VJP.
             with torch.inference_mode(False), torch.no_grad():
-                encoded = self.adapter.move_encoded(
-                    self.adapter.encode_observation(observation), parameter.device
+                encoded, generator, noise = self._prepare_sampling_inputs(
+                    observation, options, parameter.device, guided=True
                 )
-                generator = None
-                if options.seed is not None:
-                    generator = torch.Generator(device=parameter.device)
-                    generator.manual_seed(int(options.seed))
-                noise = options.noise
-                if noise is not None:
-                    noise = torch.as_tensor(
-                        noise,
-                        device=parameter.device,
-                        dtype=getattr(self.core_model, "sampling_noise_dtype", torch.float32),
-                    )
-                    if noise.is_inference():
-                        noise = noise.clone()
-                    if noise.ndim == 2:
-                        noise = noise[None]
-                    expected_noise = (
-                        observation.batch_size,
-                        self.pi05_config.action_horizon,
-                        self.pi05_config.model_action_dim,
-                    )
-                    if tuple(noise.shape) != expected_noise:
-                        raise ValueError(
-                            f"Pi0.5 Torch noise must have shape {expected_noise} or "
-                            f"{expected_noise[1:]}, got {tuple(noise.shape)}."
-                        )
                 started = time.perf_counter()
                 prefix_tensor, valid_len = self.adapter.encode_prefix_actions(
                     rtc.prefix_actions, encoded.raw_state, parameter.device
                 )
                 exec_horizon = min(
-                    int(
-                        rtc.execution_horizon
-                        if rtc.execution_horizon is not None
-                        else max(int(rtc.inference_delay) + 8, 10)
-                    ),
+                    rtc.execution_horizon or max(rtc.inference_delay + 8, 10),
                     valid_len,
                     self.pi05_config.action_horizon,
                 )
@@ -317,35 +316,9 @@ class Pi05Model(BaseVLAModule):
                 "execution_horizon": exec_horizon,
             }
         else:
-            encoded = self.adapter.move_encoded(
-                self.adapter.encode_observation(observation), parameter.device
+            encoded, generator, noise = self._prepare_sampling_inputs(
+                observation, options, parameter.device
             )
-            generator = None
-            if options.seed is not None:
-                generator = torch.Generator(device=parameter.device)
-                generator.manual_seed(int(options.seed))
-            noise = options.noise
-            if noise is not None:
-                noise = torch.as_tensor(
-                    noise,
-                    device=parameter.device,
-                    # Match sample_actions' generated noise and the JAX boundary.
-                    # Casting supplied noise to the weight dtype also quantizes
-                    # the Euler state and changes the fixed-noise parity test.
-                    dtype=getattr(self.core_model, "sampling_noise_dtype", torch.float32),
-                )
-                if noise.ndim == 2:
-                    noise = noise[None]
-                expected_noise = (
-                    observation.batch_size,
-                    self.pi05_config.action_horizon,
-                    self.pi05_config.model_action_dim,
-                )
-                if tuple(noise.shape) != expected_noise:
-                    raise ValueError(
-                        f"Pi0.5 Torch noise must have shape {expected_noise} or "
-                        f"{expected_noise[1:]}, got {tuple(noise.shape)}."
-                    )
             started = time.perf_counter()
             if self.torch_engine is None:
                 from dobot_nexus.models.pi05.openpi_torch import TorchPi05Engine
@@ -396,26 +369,7 @@ class Pi05Model(BaseVLAModule):
             decode_aux["rtc"] = rtc_aux
         output = self.adapter.decode_actions(host_actions, aux=decode_aux)
         if rtc_mode == "blend" and rtc is not None:
-            exec_horizon = min(
-                int(
-                    rtc.execution_horizon
-                    if rtc.execution_horizon is not None
-                    else max(int(rtc.inference_delay) + 8, 10)
-                ),
-                self.pi05_config.action_horizon,
-            )
-            output.actions = blend_action_chunks(
-                output.actions,
-                rtc.prefix_actions,
-                inference_delay=rtc.inference_delay,
-                execution_horizon=exec_horizon,
-                schedule=rtc.prefix_schedule,
-            )
-            output.aux["rtc"] = {
-                "mode": "blend",
-                "inference_delay": int(rtc.inference_delay),
-                "execution_horizon": exec_horizon,
-            }
+            apply_rtc_blend(output, rtc, self.pi05_config.action_horizon)
         output.timing.update({
             "model_ms": model_ms,
             "total_ms": (time.perf_counter() - started) * 1000.0,

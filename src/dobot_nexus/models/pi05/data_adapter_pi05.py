@@ -105,20 +105,10 @@ class Pi05DataAdapter(BaseDataAdapter):
     ) -> tuple[torch.Tensor, int]:
         """Encode robot-space prefix actions into static [B, H, model_action_dim] model space."""
         horizon = int(self.config.action_horizon)
-        bounded = prefix_actions
-        if hasattr(bounded, "ndim") and bounded.ndim == 2:
-            bounded = bounded[:horizon]
-        elif hasattr(bounded, "ndim") and bounded.ndim == 3:
-            bounded = bounded[:, :horizon]
-        encoded = self.pipeline.encode_actions(bounded, np.asarray(raw_state))
-        batch_size = int(encoded.shape[0])
-        valid_len = min(int(encoded.shape[1]), horizon)
-        static = np.zeros(
-            (batch_size, horizon, self.config.model_action_dim),
-            dtype=np.float32,
-        )
-        if valid_len > 0:
-            static[:, :valid_len, :] = encoded[:, :valid_len, :]
+        encoded = self.pipeline.encode_actions(prefix_actions, raw_state)
+        batch_size, valid_len, _ = encoded.shape
+        static = np.zeros((batch_size, horizon, self.config.model_action_dim), dtype=np.float32)
+        static[:, :valid_len] = encoded
         return torch.from_numpy(static).to(device, non_blocking=True), valid_len
 
     def decode_actions(

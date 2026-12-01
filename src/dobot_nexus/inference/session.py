@@ -9,21 +9,12 @@ from typing import Any
 import numpy as np
 
 from dobot_nexus.core.contracts import ObservationBatch, RTCGuidanceOptions, SamplingOptions
-from dobot_nexus.modules.rtc import ActionChunkQueue, InferRTCConfig, LatencyTracker
-
-
-def _valid_action_prefix(actions: np.ndarray, valid_mask: np.ndarray | None) -> np.ndarray:
-    if valid_mask is None:
-        return actions
-    mask = np.asarray(valid_mask)
-    if mask.shape != actions.shape[:2] or mask.dtype != np.bool_:
-        raise ValueError(
-            f"valid_mask must be bool{actions.shape[:2]}, got {mask.dtype}{mask.shape}."
-        )
-    step_valid = mask.all(axis=0)
-    invalid_at = np.flatnonzero(~step_valid)
-    valid_len = int(invalid_at[0]) if invalid_at.size > 0 else int(actions.shape[1])
-    return actions[:, :valid_len, :]
+from dobot_nexus.modules.rtc import (
+    ActionChunkQueue,
+    InferRTCConfig,
+    LatencyTracker,
+    slice_valid_action_prefix,
+)
 
 
 def _clone_value(value: Any) -> Any:
@@ -69,10 +60,8 @@ class SessionOptions:
                 )
 
 
-class PolicySession:
-    """Stateful action-buffer wrapper for synchronous robot control (with optional RTC overlap)."""
-
-    def __init__(self, policy, options: SessionOptions) -> None:
+class _SessionState:
+    def __init__(self, policy, options: SessionOptions, rtc: InferRTCConfig | None) -> None:
         if options.execute_steps <= 0:
             raise ValueError("SessionOptions.execute_steps must be positive.")
         if options.execute_steps > policy.spec.action_horizon:
@@ -80,17 +69,39 @@ class PolicySession:
                 "execute_steps cannot exceed the policy action horizon: "
                 f"{options.execute_steps} > {policy.spec.action_horizon}."
             )
-        if options.rtc is not None:
-            options.rtc.validate_horizon(policy.spec.action_horizon)
+        if rtc is not None:
+            rtc.validate_horizon(policy.spec.action_horizon)
         self.policy = policy
         self.options = options
+        self._identity = None
+        self._batch_size: int | None = None
+        self._seed = options.seed
+        self._lock = RLock()
+
+    def _validate_observation(self, observation: ObservationBatch | dict) -> ObservationBatch:
+        canonical = ObservationBatch.from_value(observation)
+        identity = (tuple(canonical.env_ids or []), tuple(canonical.prompt))
+        if self._identity is not None and identity != self._identity:
+            raise ValueError(
+                f"{type(self).__name__} env_ids or prompt changed; reset before changing tasks."
+            )
+        self._identity = identity
+        if self._batch_size is not None and canonical.batch_size != self._batch_size:
+            raise ValueError(
+                f"{type(self).__name__} batch size changed without reset: "
+                f"{canonical.batch_size} != {self._batch_size}."
+            )
+        return canonical
+
+
+class PolicySession(_SessionState):
+    """Stateful action-buffer wrapper for synchronous robot control (with optional RTC overlap)."""
+
+    def __init__(self, policy, options: SessionOptions) -> None:
+        super().__init__(policy, options, options.rtc)
         self._buffer: np.ndarray | None = None
         self._valid_prefix: np.ndarray | None = None
         self._cursor = 0
-        self._batch_size: int | None = None
-        self._seed = options.seed
-        self._identity = None
-        self._lock = RLock()
 
     @property
     def empty(self) -> bool:
@@ -139,35 +150,17 @@ class PolicySession:
             return self._act(observation)
 
     def _act(self, observation):
-        canonical = ObservationBatch.from_value(observation)
-        identity = (tuple(canonical.env_ids or []), tuple(canonical.prompt))
-        if self._identity is not None and identity != self._identity:
-            raise ValueError(
-                "PolicySession env_ids or prompt changed; reset before changing tasks."
-            )
-        self._identity = identity
-        if self._batch_size is not None and canonical.batch_size != self._batch_size:
-            raise ValueError(
-                "PolicySession batch size changed without reset: "
-                f"{canonical.batch_size} != {self._batch_size}."
-            )
+        canonical = self._validate_observation(observation)
         if self.empty:
-            rtc_options = self._build_rtc_options()
-            sampling = (
-                SamplingOptions(
-                    seed=self._seed,
-                    num_steps=self.options.num_steps,
-                    rtc=rtc_options,
-                )
-                if rtc_options is not None
-                else SamplingOptions(seed=self._seed, num_steps=self.options.num_steps)
+            sampling = SamplingOptions(
+                seed=self._seed, num_steps=self.options.num_steps, rtc=self._build_rtc_options()
             )
             output = self.policy.predict_chunk(canonical, sampling)
             # A policy may reuse its output storage on its very next prediction.
             # Staged sessions can safely share this immutable, session-owned chunk.
             full = np.array(output.actions, dtype=np.float32, order="C", copy=True)
             full.setflags(write=False)
-            valid_prefix = _valid_action_prefix(full, output.valid_mask)
+            valid_prefix = slice_valid_action_prefix(full, output.valid_mask)
             if valid_prefix.shape[1] == 0:
                 raise ValueError("Policy returned zero valid action steps (invalid action at step 0 in valid_mask).")
             self._valid_prefix = valid_prefix
@@ -188,34 +181,20 @@ class _PendingPrediction:
     estimated_delay: int
 
 
-class AsyncPolicySession:
+class AsyncPolicySession(_SessionState):
     """Real-Time Chunking (RTC) asynchronous session with background overlapped chunking."""
 
     def __init__(self, policy, options: SessionOptions) -> None:
-        if options.execute_steps <= 0:
-            raise ValueError("SessionOptions.execute_steps must be positive.")
-        if options.execute_steps > policy.spec.action_horizon:
-            raise ValueError(
-                "execute_steps cannot exceed the policy action horizon: "
-                f"{options.execute_steps} > {policy.spec.action_horizon}."
-            )
-        rtc = options.rtc or InferRTCConfig(enabled=True, async_execution=True)
-        rtc.validate_horizon(policy.spec.action_horizon)
-        self.policy = policy
-        self.options = options
-        self.rtc_config = rtc
+        self.rtc_config = options.rtc or InferRTCConfig(enabled=True, async_execution=True)
+        super().__init__(policy, options, self.rtc_config)
         self._queue = ActionChunkQueue()
         self._latency = LatencyTracker()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nexus-rtc")
         self._pending: _PendingPrediction | None = None
-        self._identity = None
-        self._batch_size: int | None = None
-        self._seed = options.seed
         self._chunk_counter = 0
         self._merge_count = 0
         self._sync_fallback_count = 0
         self._closed = False
-        self._lock = RLock()
 
     def __enter__(self) -> AsyncPolicySession:
         return self
@@ -371,18 +350,7 @@ class AsyncPolicySession:
         with self._lock:
             if self._closed:
                 raise RuntimeError("AsyncPolicySession is closed.")
-            canonical = ObservationBatch.from_value(observation)
-            identity = (tuple(canonical.env_ids or []), tuple(canonical.prompt))
-            if self._identity is not None and identity != self._identity:
-                raise ValueError(
-                    "AsyncPolicySession env_ids or prompt changed; reset before changing tasks."
-                )
-            self._identity = identity
-            if self._batch_size is not None and canonical.batch_size != self._batch_size:
-                raise ValueError(
-                    "AsyncPolicySession batch size changed without reset: "
-                    f"{canonical.batch_size} != {self._batch_size}."
-                )
+            canonical = self._validate_observation(observation)
             self._batch_size = canonical.batch_size
 
             # 1. Harvest completed background chunk immediately without blocking.
