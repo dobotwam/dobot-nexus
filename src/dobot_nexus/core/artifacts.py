@@ -300,8 +300,20 @@ class ArtifactManager:
         if preflight_error is not None:
             raise preflight_error
         try:
-            return self._save_staged(staging_dir, checkpoint_dir, model, runtime, optimizer, scheduler,
-                                     config, step, metrics, data_state, ema, resume_limit)
+            return self._save_staged(
+                staging_dir,
+                checkpoint_dir,
+                model,
+                runtime,
+                optimizer,
+                scheduler,
+                config,
+                step,
+                metrics,
+                data_state,
+                ema,
+                resume_limit,
+            )
         finally:
             if runtime.is_main_process and staging_dir.exists():
                 shutil.rmtree(staging_dir)

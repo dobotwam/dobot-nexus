@@ -149,13 +149,22 @@ class ObservationBatch:
             times = _as_numpy(self.timestamps)
             if (times.shape != (batch_size,) or times.dtype.kind not in "iuf"
                     or not np.isfinite(times).all()):
-                raise ValueError("timestamps must contain one finite numeric value per observation.")
+                raise ValueError(
+                    "timestamps must contain one finite numeric value per observation."
+                )
             self.timestamps = times
         control = {}
         for name, raw in self.control.items():
             signal = _as_numpy(raw)
-            if not isinstance(name, str) or not name or signal.shape != (batch_size,) or signal.dtype != np.bool_:
-                raise ValueError("Observation control signals require a nonempty name and bool [B] values.")
+            if (
+                not isinstance(name, str)
+                or not name
+                or signal.shape != (batch_size,)
+                or signal.dtype != np.bool_
+            ):
+                raise ValueError(
+                    "Observation control signals require a nonempty name and bool [B] values."
+                )
             control[name] = np.ascontiguousarray(signal).copy()
         self.control = control
         self.images = images

@@ -231,7 +231,9 @@ class Pi05Config:
         if (mode == "infer"
                 and result.torch_compile and result.torch_compile_mode == "openpi"
                 and result.operator_numerics != "openpi"):
-            raise ValueError("runtime.compile_mode='openpi' requires model.operator_numerics='openpi'.")
+            raise ValueError(
+                "runtime.compile_mode='openpi' requires model.operator_numerics='openpi'."
+            )
         if (mode == "infer"
                 and result.torch_compile and result.torch_compile_mode == "legacy"
                 and result.operator_numerics != "legacy"):
@@ -318,7 +320,12 @@ class Pi05Config:
             raise ValueError("Pi0.5 num_steps must be positive.")
         if self.cuda_graph_max_entries <= 0:
             raise ValueError("runtime.cuda_graph_max_entries must be positive.")
-        if self.torch_compile_mode not in {"legacy", "openpi", "default", "max-autotune-no-cudagraphs"}:
+        if self.torch_compile_mode not in {
+            "legacy",
+            "openpi",
+            "default",
+            "max-autotune-no-cudagraphs",
+        }:
             raise ValueError(
                 "Pi0.5 runtime.compile_mode must be 'legacy', 'openpi', 'default', "
                 "or 'max-autotune-no-cudagraphs'."

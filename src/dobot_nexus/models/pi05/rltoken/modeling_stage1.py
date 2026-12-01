@@ -17,7 +17,6 @@ from dobot_nexus.core.config import clone_config, load_config
 from dobot_nexus.core.contracts import TrainOutput
 from dobot_nexus.models.pi05.configuration_pi05 import _torch_dtype
 from dobot_nexus.models.pi05.modeling_pi05 import Pi05Model
-
 from dobot_nexus.modules.rtc import TrainRTCConfig
 
 from .data_adapter import Pi05RLDataAdapter
@@ -70,7 +69,10 @@ class Pi05RLTokenModel(Pi05Model):
         compute_precision = str(config.model.get(
             "precision", config.get("runtime", {}).get("precision", "bf16")
         ))
-        if frozen_precision == "bf16" and _torch_dtype(compute_precision, field="precision") == torch.float32:
+        if (
+            frozen_precision == "bf16"
+            and _torch_dtype(compute_precision, field="precision") == torch.float32
+        ):
             raise ValueError("FP32 compute requires FP32 frozen provider parameters.")
         if config.model.get("inference_parameter_precision", frozen_precision) != frozen_precision:
             raise ValueError(
@@ -96,7 +98,9 @@ class Pi05RLTokenModel(Pi05Model):
         if self.token_only:
             self.core_model.eval().requires_grad_(False)
             # Match an existing BC deployment without quantizing trainable Token parameters.
-            self.core_model.to(dtype=torch.bfloat16 if frozen_precision == "bf16" else torch.float32)
+            self.core_model.to(
+                dtype=torch.bfloat16 if frozen_precision == "bf16" else torch.float32
+            )
             self.pi05_config = replace(self.pi05_config, parameter_precision=frozen_precision)
         if self._stage_state is not None:
             state = self._stage_state
@@ -195,7 +199,9 @@ class Pi05RLTokenModel(Pi05Model):
                 loss = reconstruction_loss(self.token_decoder(latent, prefix, valid), prefix, valid)
                 metrics = {"token_loss": loss.detach()}
                 if not self.training:
-                    metrics.update(latent_diagnostics(self.token_encoder, self.token_decoder, prefix, valid))
+                    metrics.update(
+                        latent_diagnostics(self.token_encoder, self.token_decoder, prefix, valid)
+                    )
             return TrainOutput(loss, metrics, {"token_loss": loss})
         loss_steps, prefix, valid = self.core_model.compute_loss(
             batch["observation"],

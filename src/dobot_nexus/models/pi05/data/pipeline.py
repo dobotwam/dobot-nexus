@@ -281,7 +281,10 @@ class Pi05Pipeline:
                     or self.normalization["version"] != 1):
                 raise ValueError("data.normalization mapping requires type and version: 1.")
             self.normalization = self.normalization["type"]
-        if not isinstance(self.normalization, str) or self.normalization not in {"zscore", "quantile"}:
+        if not isinstance(self.normalization, str) or self.normalization not in {
+            "zscore",
+            "quantile",
+        }:
             raise ValueError("data.normalization must be zscore or quantile.")
         self.image_fields, self.state_key, self.action_key, self.language_key = _field_mapping(
             root_config
@@ -564,7 +567,10 @@ class Pi05Pipeline:
         transformed = _TransformedDataset(dataset, self)
         if data.get("episode_ids") is not None:
             from dobot_nexus.data.lerobot.dataset import episode_indices
-            transformed = torch.utils.data.Subset(transformed, episode_indices(dataset, data.episode_ids))
+
+            transformed = torch.utils.data.Subset(
+                transformed, episode_indices(dataset, data.episode_ids)
+            )
         seed = int(self.root_config.get("exp", {}).get("seed", 0))
         generator = torch.Generator().manual_seed(seed)
         loader = torch.utils.data.DataLoader(

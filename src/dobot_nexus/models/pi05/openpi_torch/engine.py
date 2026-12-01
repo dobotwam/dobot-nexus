@@ -168,7 +168,9 @@ class TorchPi05Engine:
                 if self.compile_mode == "max-autotune-no-cudagraphs":
                     options.update(max_autotune=True, coordinate_descent_tuning=True)
                 if self.compile_mode in {"legacy", "openpi"}:
-                    ops = self._legacy_ops() if self.compile_mode == "legacy" else self._openpi_ops()
+                    ops = (
+                        self._legacy_ops() if self.compile_mode == "legacy" else self._openpi_ops()
+                    )
 
                     # Keep native prefix arithmetic. Compile the repeatedly used
                     # action expert, retaining ATen numerical boundaries rather
@@ -185,7 +187,7 @@ class TorchPi05Engine:
                     self._compiled = tuple(torch.compile(
                         fn, options=options, fullgraph=True, dynamic=False,
                     ) for fn in (self.core.build_prefix_cache, self.core.run_suffix))
-            callbacks = dict(zip(("_prefix_fn", "_suffix_fn"), self._compiled))
+            callbacks = dict(zip(("_prefix_fn", "_suffix_fn"), self._compiled, strict=True))
         rtc_mask = model_kwargs.get("rtc_prefix_mask")
         if modulations is not None:
             suffix = callbacks.get("_suffix_fn", self.core.run_suffix)
@@ -322,7 +324,9 @@ class TorchPi05Engine:
                 self._graphs.move_to_end(key)
                 stream = torch.cuda.current_stream(device)
                 stream.wait_event(entry.ready)
-                for destination, source in zip(_tensor_leaves(entry.inputs), _tensor_leaves(inputs)):
+                for destination, source in zip(
+                    _tensor_leaves(entry.inputs), _tensor_leaves(inputs), strict=True
+                ):
                     destination.copy_(source)
                 entry.graph.replay()
                 # A caller may retain its result across subsequent replays.

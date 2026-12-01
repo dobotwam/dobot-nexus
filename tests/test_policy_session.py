@@ -214,8 +214,11 @@ class PolicySessionTest(unittest.TestCase):
                 self._check_session_snapshots(horizon, masks)
 
     def _check_session_snapshots(self, horizon, masks):
-        shared = PolicyOutput(np.zeros((1, horizon, 1), np.float32), valid_mask=np.zeros((1, horizon), bool),
-                              aux={"sample": np.zeros(1)})
+        shared = PolicyOutput(
+            np.zeros((1, horizon, 1), np.float32),
+            valid_mask=np.zeros((1, horizon), bool),
+            aux={"sample": np.zeros(1)},
+        )
         outputs = {}
 
         def predict(obs, options):

@@ -166,7 +166,9 @@ class PolicySession(_SessionState):
             full.setflags(write=False)
             valid_prefix = slice_valid_action_prefix(full, output.valid_mask)
             if valid_prefix.shape[1] == 0:
-                raise ValueError("Policy returned zero valid action steps (invalid action at step 0 in valid_mask).")
+                raise ValueError(
+                    "Policy returned zero valid action steps (invalid action at step 0)."
+                )
             self._valid_prefix = valid_prefix
             self._buffer = valid_prefix[:, : self.options.execute_steps]
             self._cursor = 0

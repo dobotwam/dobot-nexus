@@ -60,7 +60,9 @@ class Pi05Model(BaseVLAModule):
                 )
             self._configure_core()
             if self.pi05_config.autocast == "off":
-                from dobot_nexus.models.pi05.torch_core.numerics import configure_input_dtype_linears
+                from dobot_nexus.models.pi05.torch_core.numerics import (
+                    configure_input_dtype_linears,
+                )
 
                 configure_input_dtype_linears(self.core_model)
         self.loaded_checkpoint = self._load_core_checkpoint()

@@ -276,7 +276,11 @@ class Pi0(model.BaseModel):
             )
 
         # Keep the training path and its dtype/rounding unchanged.
-        project = (lambda module, value: module(value)) if inference_ops is None else inference_ops.project
+        project = (
+            (lambda module, value: module(value))
+            if inference_ops is None
+            else inference_ops.project
+        )
         silu = F.silu if inference_ops is None else inference_ops.silu
         time_embedding = posemb_sincos if inference_ops is None else inference_ops.time_embedding
         action_tokens = project(self.action_in_proj, noisy_actions)
@@ -400,8 +404,11 @@ class Pi0(model.BaseModel):
                 is_prefix, torch.full_like(base_time, float(rtc_clean_time)), base_time
             )
         u_t = noise - actions
-        memory_kwargs = (self._encode_memory(memory_inputs)
-                         if memory_inputs is not None or getattr(self, "memory_encoder", None) is not None else {})
+        memory_kwargs = (
+            self._encode_memory(memory_inputs)
+            if memory_inputs is not None or getattr(self, "memory_encoder", None) is not None
+            else {}
+        )
 
         # One forward pass for prefix + suffix
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
@@ -527,8 +534,11 @@ class Pi0(model.BaseModel):
             actions: (B, action_horizon, action_dim)
         """
         observation = model.preprocess_observation(observation, train=False)
-        memory_kwargs = (self._encode_memory(memory_inputs)
-                         if memory_inputs is not None or getattr(self, "memory_encoder", None) is not None else {})
+        memory_kwargs = (
+            self._encode_memory(memory_inputs)
+            if memory_inputs is not None or getattr(self, "memory_encoder", None) is not None
+            else {}
+        )
         if _cache_memory and memory_kwargs:
             if self.training:
                 raise RuntimeError("Memory KV caching requires eval mode.")

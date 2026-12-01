@@ -22,8 +22,12 @@ class PolicyTest(unittest.TestCase):
     def test_deployment_restores_phase_routing_and_requires_live_signal(self):
         from .test_routing import SWITCH, flagged
         config = self.make_config()
-        config.algorithm = _wrap(dict(target="dobot_nexus.algorithms.rltoken.training:RLTokenTrainer",
-                                      policy_switch=SWITCH))
+        config.algorithm = _wrap(
+            dict(
+                target="dobot_nexus.algorithms.rltoken.training:RLTokenTrainer",
+                policy_switch=SWITCH,
+            )
+        )
         policy = RLTokenPolicy(config, mode="infer")
         root = self.root / "phase-deployment"
         write_model_bundle(root, policy, config)
@@ -32,7 +36,9 @@ class PolicyTest(unittest.TestCase):
         loaded = RLTokenPolicy(config, mode="infer")
         self.assertEqual(loaded.policy_switch.execution_scope, "critical_phase")
         calls = []
-        hook = loaded.actor.register_forward_pre_hook(lambda module, args: calls.append(len(args[0])))
+        hook = loaded.actor.register_forward_pre_hook(
+            lambda module, args: calls.append(len(args[0]))
+        )
         self.addCleanup(hook.remove)
         with self.assertRaisesRegex(ValueError, "rlt_switch_flags"):
             loaded.predict_action_chunk(observation(), SamplingOptions())

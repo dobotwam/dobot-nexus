@@ -146,7 +146,9 @@ def _time_embedding(
     # CUDA autocast changes the einsum output before sin/cos, even though its
     # operands are FP32. Carry that state explicitly across the opaque boundary.
     with torch.autocast(pos.device.type, dtype=autocast_dtype, enabled=autocast_dtype is not None):
-        fraction = torch.linspace(0.0, 1.0, embedding_dim // 2, device=pos.device, dtype=torch.float32)
+        fraction = torch.linspace(
+            0.0, 1.0, embedding_dim // 2, device=pos.device, dtype=torch.float32
+        )
         period = min_period * (max_period / min_period) ** fraction
         inv_period = 1.0 / period * 2 * torch.pi
         radians = (

@@ -121,13 +121,17 @@ class Experiment:
                 if not isinstance(overwrite, bool):
                     raise ValueError("exp.overwrite must be a boolean.")
                 if not config.get("train", {}).get("resume_from"):
-                    outputs = (run_dir / key for key in ("checkpoints", "token", "rltoken", "cache"))
+                    outputs = (
+                        run_dir / key for key in ("checkpoints", "token", "rltoken", "cache")
+                    )
                     saved = any(path.is_dir() and any(path.iterdir()) for path in outputs)
                     if saved and overwrite:
                         raise RuntimeError("Refusing to overwrite saved artifacts.")
                     if not overwrite and (saved or (run_dir / "config_resolved.yaml").exists()):
-                        raise RuntimeError("Populated run directory. Use a distinct exp.name, "
-                                           "exp.auto_suffix=true, train.resume_from=..., or exp.overwrite=true.")
+                        raise RuntimeError(
+                            "Populated run directory. Use a distinct exp.name, "
+                            "exp.auto_suffix=true, train.resume_from=..., or exp.overwrite=true."
+                        )
                     experiment.write_resolved_config()
                 (run_dir / "logs").mkdir(exist_ok=True)
                 handler = logging.FileHandler(run_dir / "logs" / f"{config.task}.log")
