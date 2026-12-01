@@ -14,7 +14,7 @@ from pathlib import Path
 def main():
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix='nexus-wheel-') as directory:
-        workspace = Path(directory)
+        workspace = Path(directory).resolve()
         wheel_dir = workspace/'dist'
         wheel_dir.mkdir()
         source = workspace/'source'
@@ -112,11 +112,13 @@ with patch.dict(sys.modules, {"transformers": None, "diffusers": None}):
         assert resolved.image_size == (16, 16) and resolved.embodiment_id == 2
         assert config.data.normalization == 'zscore'
         assert config.data.transforms.action == saved.data.transforms.action
-        config = load_config(template, [checkpoint, 'model.action_horizon=40'], expected_task='train')
+        overrides = [checkpoint, 'model.action_horizon=40']
+        config = load_config(template, overrides, expected_task='train')
         try:
             GrootConfig.from_config(config, mode='train')
         except ValueError as exc:
-            assert 'model.action_horizon' in str(exc) and 'allow_artifact_codec_override' in str(exc)
+            assert 'model.action_horizon' in str(exc)
+            assert 'allow_artifact_codec_override' in str(exc)
         else:
             raise AssertionError(f'{template}: explicit action_horizon=40 accepted')
 for target in ('dobot_nexus.models.pi05.modeling_pi05:Pi05Model',
@@ -130,7 +132,7 @@ for target in ('dobot_nexus.models.pi05.modeling_pi05:Pi05Model',
         with patch('dobot_nexus.inference.load_policy', side_effect=lambda config: config):
             config = _load_policy(args)
         assert config.model.target == target
-        assert config.model.artifact == artifact
+        assert pathlib.Path(config.model.artifact) == pathlib.Path(artifact).resolve()
 print(json.dumps({'version': dobot_nexus.__version__, 'profiles_loaded': 4,
                   'targets_imported': len(targets), 'installed_module': dobot_nexus.__file__}))
 '''
