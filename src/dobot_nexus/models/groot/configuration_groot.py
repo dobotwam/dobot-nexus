@@ -21,6 +21,7 @@ from dobot_nexus.core.config import (
     resolve_checkpoint_artifact,
     resolve_training_runtime,
 )
+from dobot_nexus.modules.rtc import TrainRTCConfig
 
 from .torch_core.configuration import Gr00tN1d7CoreConfig
 
@@ -350,7 +351,14 @@ class GrootConfig(Gr00tN1d7CoreConfig):
     def from_config(cls, config, *, mode: str) -> GrootConfig:
         if mode not in {"train", "infer"}:
             raise ValueError(f"GR00T mode must be train or infer, got {mode!r}")
-        model = dict(config["model"])
+        model = config["model"]
+        if TrainRTCConfig.from_mapping(model.get("rtc")).enabled:
+            raise ValueError(
+                "GR00T does not support training-time model.rtc; "
+                "configure runtime RTC blending via inference.rtc instead."
+            )
+        model.pop("rtc", None)
+        model = dict(model)
         for key in ("embodiment_tag", "formalize_language"):
             if model.get(key) is None:
                 model.pop(key, None)

@@ -204,6 +204,11 @@ class GrootMemoryTest(unittest.TestCase):
             session = open_memory_session(
                 infer, options=SessionOptions(execute_steps=1, seed=7, num_steps=3)
             )
+            infer.inference["rtc"] = {
+                "enabled": True, "async_execution": True, "execution_horizon": 2,
+            }
+            with self.assertRaisesRegex(ValueError, "MemorySession does not support"):
+                open_memory_session(infer)
             obs = {
                 "state": self.frames[0]["observation.state"],
                 "images": {"wrist": self.frames[0]["rgb"]},
@@ -244,6 +249,8 @@ class GrootMemoryTest(unittest.TestCase):
             weights = artifact / manifest["files"]["weights"]
             torch.save(base.state_dict(), weights)
             cfg.model.checkpoint = str(weights)
-            cfg.model.memory["vision_checkpoint"] = str(artifact / manifest["files"]["memory_vision"])
+            cfg.model.memory["vision_checkpoint"] = str(
+                artifact / manifest["files"]["memory_vision"]
+            )
             with self.assertRaisesRegex(RuntimeError, "Missing GR00T checkpoint keys: .*memory"):
                 GrootMemoryModel(cfg, mode="train", processor=StubProcessor())

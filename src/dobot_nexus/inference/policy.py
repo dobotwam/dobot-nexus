@@ -25,6 +25,7 @@ from dobot_nexus.core.contracts import (
     SamplingOptions,
 )
 from dobot_nexus.core.import_utils import build_model, import_from_string
+from dobot_nexus.inference.session import SessionOptions
 from dobot_nexus.modules.rtc import (
     InferRTCConfig,
     blend_action_chunks,
@@ -373,9 +374,7 @@ class InferencePolicy:
             )
         return output
 
-    def create_session(self, options=None):
-        from dobot_nexus.inference.session import AsyncPolicySession, PolicySession, SessionOptions
-
+    def resolve_session_options(self, options=None) -> SessionOptions:
         if options is None:
             options = SessionOptions(
                 execute_steps=int(
@@ -385,6 +384,12 @@ class InferencePolicy:
                 num_steps=self.config.get("inference", {}).get("num_steps"),
                 rtc=self.rtc_config if self.rtc_config.enabled else None,
             )
+        return options
+
+    def create_session(self, options=None):
+        from dobot_nexus.inference.session import AsyncPolicySession, PolicySession
+
+        options = self.resolve_session_options(options)
         if options.rtc is not None and options.rtc.enabled and options.rtc.async_execution:
             return AsyncPolicySession(self, options)
         return PolicySession(self, options)

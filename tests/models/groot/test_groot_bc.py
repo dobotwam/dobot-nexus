@@ -56,6 +56,11 @@ class GrootBCTest(unittest.TestCase):
         core = stub_core(Gr00tN1d7CoreConfig.from_dict(self.cfg.model))
         return GrootModel(self.cfg, mode="train", core_model=core, processor=StubProcessor())
 
+    def test_training_rtc_rejected(self):
+        self.cfg.model["rtc"] = {"enabled": True}
+        with self.assertRaisesRegex(ValueError, "GR00T does not support training-time model.rtc"):
+            GrootConfig.from_config(self.cfg, mode="train")
+
     def test_action_codec(self):
         for normalization in ("quantile", "zscore"):
             for transform in ("absolute", "delta"):

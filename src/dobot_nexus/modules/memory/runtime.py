@@ -122,6 +122,11 @@ class MemorySession:
         max_batch_frames: int = 128,
         single_frame: SingleFrame | None = None,
     ) -> None:
+        if options.rtc is not None and options.rtc.enabled and options.rtc.async_execution:
+            raise ValueError(
+                "MemorySession does not support inference.rtc.async_execution=true; "
+                "use synchronous RTC overlap instead."
+            )
         if any(
             type(n) is not int or n < 1
             for n in (max_environments, max_history_bytes, max_batch_frames)

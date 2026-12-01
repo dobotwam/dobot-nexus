@@ -21,7 +21,7 @@ def open_memory_session(config, *, options=None):
         device=policy.device,
         expected_sha256=spec.vision_sha256,
     )
-    return MemorySession(policy, encoder, spec, policy.create_session(options).options)
+    return MemorySession(policy, encoder, spec, policy.resolve_session_options(options))
 
 
 def main(argv=None):
