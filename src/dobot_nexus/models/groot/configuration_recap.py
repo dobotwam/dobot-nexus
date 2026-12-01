@@ -38,9 +38,9 @@ def resolve_policy_config(config: Config, *, mode: str) -> Config:
             or trained.model.target != meta_model.get("target")
         ):
             raise ValueError("The Artifact is not a GrootReCapModel policy Artifact.")
-        saved = validate_policy_config(trained)
+        saved = asdict(validate_policy_config(trained))
         expected = {
-            **asdict(saved),
+            **saved,
             "positive_tag": POSITIVE_TAG,
             "negative_tag": NEGATIVE_TAG,
             "default_condition": "base",
@@ -49,9 +49,9 @@ def resolve_policy_config(config: Config, *, mode: str) -> Config:
             raise ValueError("Artifact RECAP metadata disagrees with its resolved configuration.")
         explicit = mapping(model.get("recap", {}), "model.recap")
         check_keys(explicit, ReCapPolicyConfig.__dataclass_fields__, "model.recap")
-        if any(value != asdict(saved)[key] for key, value in explicit.items()):
+        if any(value != saved[key] for key, value in explicit.items()):
             raise ValueError("Cannot override the trained RECAP recipe or condition dropout.")
-        model["recap"] = Config(asdict(saved))
+        model["recap"] = Config(saved)
     else:
         model["recap"] = Config(asdict(validate_policy_config(resolved)))
     data = resolved.setdefault("data", Config())

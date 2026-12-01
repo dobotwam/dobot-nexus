@@ -6,14 +6,46 @@ from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 
-from dobot_nexus.core.config import Config, clone_config
+from dobot_nexus.core.artifacts import load_manifest, resolve_artifact
+from dobot_nexus.core.config import Config, clone_config, load_config, resolve_checkpoint_artifact
 from dobot_nexus.modules.memory.types import MemoryConfig
 
-from ..configuration_groot import _bool, resolve_checkpoint_artifact
+from ..configuration_groot import _bool
 from .feature_store import content_sha256
 
 MODEL_TARGET = "dobot_nexus.models.groot.memory.modeling_memory:GrootMemoryModel"
 _PLACEHOLDER_VISION_CKPT = "/path/to/frozen_vision.npz"
+
+
+def _load_memory_artifact(root, *, mode):
+    metadata = load_manifest(root)
+    saved = load_config(root / "config_resolved.yaml", expected_task="train").model
+    model = metadata.get("model", {})
+    targets = (model.get("target"), saved.get("target"))
+    if mode == "train" and MODEL_TARGET not in targets:
+        return None  # Base GR00T checkpoint with a freshly initialized memory encoder.
+    if targets != (MODEL_TARGET, MODEL_TARGET) or "memory" not in saved:
+        if mode == "infer":
+            raise ValueError("Expected a GrootMemoryModel Artifact.")
+        raise ValueError("Artifact memory metadata disagrees with its configuration.")
+    trained = asdict(MemoryConfig.from_dict(saved.memory))
+    if not trained["vision_sha256"]:
+        raise ValueError("Artifact memory.vision_sha256 is required.")
+    if model.get("memory") != trained:
+        raise ValueError("Artifact memory metadata disagrees with its configuration.")
+    bundled = None
+    if metadata.get("files", {}).get("memory_vision") == "deployment/memory/vision.npz":
+        path = (root / "deployment/memory/vision.npz").resolve()
+        if path.is_file() and (mode == "train" or path.is_relative_to(root.resolve())):
+            bundled = str(path)
+        elif mode == "infer":
+            raise FileNotFoundError(f"Bundled memory vision encoder not found: {path}")
+    elif mode == "infer":
+        raise ValueError("Artifact does not contain its frozen memory vision encoder.")
+    reference = saved.get("memory_reference_sha256")
+    if mode == "infer" and reference and model.get("memory_reference_sha256") != reference:
+        raise ValueError("Artifact reference source metadata disagrees with its configuration.")
+    return trained, bundled, reference
 
 
 def resolve_config(config, *, mode: str) -> tuple[Config, MemoryConfig]:
@@ -24,122 +56,51 @@ def resolve_config(config, *, mode: str) -> tuple[Config, MemoryConfig]:
     model = resolved.setdefault("model", Config())
     trained_vision_sha: str | None = None
     allow_override = False
-    if mode == "infer" and model.get("artifact"):
-        from dobot_nexus.core.artifacts import load_manifest, resolve_artifact
-        from dobot_nexus.core.config import load_config
-
+    incoming = model.get("memory", {})
+    if not isinstance(incoming, Mapping):
+        raise ValueError("model.memory must be a mapping.")
+    root = None
+    if mode == "train":
+        root = resolve_checkpoint_artifact(model.get("checkpoint"))
+    elif model.get("artifact"):
         root = resolve_artifact(str(model.artifact))
-        manifest = load_manifest(root)
-        saved = load_config(root / "config_resolved.yaml", expected_task="train")
-        if (
-            manifest.get("model", {}).get("target") != MODEL_TARGET
-            or saved.model.get("target") != MODEL_TARGET
-        ):
-            raise ValueError("Expected a GrootMemoryModel Artifact.")
-        trained = MemoryConfig.from_dict(saved.model.memory)
-        if not trained.vision_sha256:
-            raise ValueError("Artifact memory.vision_sha256 is required.")
-        raw_incoming = model.get("memory", {})
-        if not isinstance(raw_incoming, Mapping):
-            raise ValueError("model.memory must be a mapping.")
-        incoming = dict(raw_incoming)
-        trained_dict = asdict(trained)
-        unknown = set(incoming) - set(trained_dict)
-        if unknown:
-            raise ValueError(f"Unknown memory configuration fields: {sorted(unknown)}")
-        for key, value in incoming.items():
-            if key != "vision_checkpoint" and value != trained_dict.get(key):
-                raise ValueError(f"Cannot override trained memory.{key}.")
-        if manifest["model"].get("memory") != trained_dict:
-            raise ValueError("Artifact memory metadata disagrees with its configuration.")
-        vision_rel = manifest.get("files", {}).get("memory_vision")
-        if vision_rel != "deployment/memory/vision.npz":
-            raise ValueError("Artifact does not contain its frozen memory vision encoder.")
-        vision_path = (root / vision_rel).resolve()
-        if not vision_path.is_relative_to(root.resolve()) or not vision_path.is_file():
-            raise FileNotFoundError(f"Bundled memory vision encoder not found: {vision_path}")
-        spec = {**trained_dict, "vision_checkpoint": str(vision_path)}
-        model["memory"] = Config(spec)
-        trained_source = saved.model.get("memory_reference_sha256")
-        if trained_source:
-            if manifest["model"].get("memory_reference_sha256") != trained_source:
-                raise ValueError(
-                    "Artifact reference source metadata disagrees with its configuration."
-                )
-            if model.get("memory_reference_sha256", trained_source) != trained_source:
+    artifact = _load_memory_artifact(root, mode=mode) if root is not None else None
+    if artifact:
+        trained, bundled, reference = artifact
+        if mode == "infer":
+            unknown = incoming.keys() - trained.keys()
+            if unknown:
+                raise ValueError(f"Unknown memory configuration fields: {sorted(unknown)}")
+            for key, value in incoming.items():
+                if key != "vision_checkpoint" and value != trained[key]:
+                    raise ValueError(f"Cannot override trained memory.{key}.")
+            incoming = {**trained, "vision_checkpoint": bundled}
+            if reference and model.get("memory_reference_sha256", reference) != reference:
                 raise ValueError("Cannot override the trained memory reference source identity.")
-            model["memory_reference_sha256"] = trained_source
-    else:
-        raw_memory = model.get("memory", {})
-        if not isinstance(raw_memory, Mapping):
-            raise ValueError("model.memory must be a mapping.")
-        memory_dict = dict(raw_memory)
-        if mode == "train":
-            artifact_root = resolve_checkpoint_artifact(model.get("checkpoint"))
-            if artifact_root is not None:
-                from dobot_nexus.core.artifacts import load_manifest
-                from dobot_nexus.core.config import load_config
+            if reference:
+                model["memory_reference_sha256"] = reference
+        else:
+            allow_override = _bool(
+                model.get("allow_artifact_codec_override", False),
+                "model.allow_artifact_codec_override",
+            )
+            trained_vision_sha = trained["vision_sha256"]
+            overrides = {key: value for key, value in incoming.items() if value is not None}
+            for key in overrides.keys() - {"vision_checkpoint", "vision_sha256"}:
+                if not allow_override and overrides[key] != trained.get(key):
+                    raise ValueError(
+                        f"model.memory.{key} conflicts with the Artifact. Set "
+                        "model.allow_artifact_codec_override=true for intentional transfer"
+                    )
+            checkpoint = overrides.get("vision_checkpoint")
+            if not checkpoint or str(checkpoint) == _PLACEHOLDER_VISION_CKPT:
+                if bundled:
+                    overrides["vision_checkpoint"] = bundled
+            elif allow_override and not overrides.get("vision_sha256"):
+                overrides["vision_sha256"] = ""
+            incoming = {**trained, **overrides}
 
-                manifest = load_manifest(artifact_root)
-                saved = load_config(artifact_root / "config_resolved.yaml", expected_task="train")
-                is_memory_artifact = (
-                    manifest.get("model", {}).get("target") == MODEL_TARGET
-                    or saved.model.get("target") == MODEL_TARGET
-                )
-                if is_memory_artifact:
-                    if (
-                        manifest.get("model", {}).get("target") != MODEL_TARGET
-                        or saved.model.get("target") != MODEL_TARGET
-                        or "memory" not in saved.model
-                    ):
-                        raise ValueError(
-                            "Artifact memory metadata disagrees with its configuration."
-                        )
-                    allow_override = _bool(
-                        model.get("allow_artifact_codec_override", False),
-                        "model.allow_artifact_codec_override",
-                    )
-                    trained = MemoryConfig.from_dict(saved.model.memory)
-                    if not trained.vision_sha256:
-                        raise ValueError("Artifact memory.vision_sha256 is required.")
-                    trained_dict = asdict(trained)
-                    if manifest.get("model", {}).get("memory") != trained_dict:
-                        raise ValueError(
-                            "Artifact memory metadata disagrees with its configuration."
-                        )
-                    trained_vision_sha = trained.vision_sha256
-                    vision_rel = manifest.get("files", {}).get("memory_vision")
-                    bundled = (
-                        (artifact_root / vision_rel).resolve()
-                        if vision_rel == "deployment/memory/vision.npz"
-                        else None
-                    )
-                    configured_ckpt = memory_dict.get("vision_checkpoint")
-                    explicit_sha = memory_dict.get("vision_sha256")
-                    is_unset = (
-                        not configured_ckpt
-                        or str(configured_ckpt) == _PLACEHOLDER_VISION_CKPT
-                    )
-                    if bundled is not None and bundled.is_file() and is_unset:
-                        memory_dict["vision_checkpoint"] = str(bundled)
-                    for key, value in memory_dict.items():
-                        if (
-                            key not in {"vision_checkpoint", "vision_sha256"}
-                            and value is not None
-                            and value != trained_dict.get(key)
-                            and not allow_override
-                        ):
-                            raise ValueError(
-                                f"model.memory.{key} conflicts with the Artifact. Set "
-                                "model.allow_artifact_codec_override=true for intentional transfer"
-                            )
-                    non_null = {k: v for k, v in memory_dict.items() if v is not None}
-                    if allow_override and not is_unset and not explicit_sha:
-                        non_null["vision_sha256"] = ""
-                    memory_dict = {**trained_dict, **non_null}
-        model["memory"] = Config(memory_dict)
-
-    memory = MemoryConfig.from_dict(model["memory"])
+    memory = MemoryConfig.from_dict(incoming)
     if not memory.vision_checkpoint:
         raise ValueError(
             "model.memory.vision_checkpoint must name the fixed SigLIP .npz checkpoint."

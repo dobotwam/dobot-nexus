@@ -30,6 +30,7 @@ from .training.checkpoint import load_groot_checkpoint, strip_prefixes
 
 
 class GrootModel(BaseVLAModule):
+    _adapter_type = GrootDataAdapter
     validate_artifact_data_overrides = staticmethod(validate_artifact_data_overrides)
 
     def __init__(self, config, *, mode: str, core_model=None, processor=None):
@@ -125,7 +126,7 @@ class GrootModel(BaseVLAModule):
         )
 
     def _build_adapter(self, *, processor=None):
-        return GrootDataAdapter(
+        return self._adapter_type(
             self.groot_config, self.root_config, processor=processor, mode=self.mode
         )
 
@@ -135,6 +136,7 @@ class GrootModel(BaseVLAModule):
     def _record_config(self, config):
         model_cfg = config.setdefault("model", Config())
         data_cfg = config.setdefault("data", Config())
+        cfg = self.groot_config
         for key in (
             "state_dim",
             "action_dim",
@@ -149,20 +151,19 @@ class GrootModel(BaseVLAModule):
             "formalize_language",
             "attention_backend",
         ):
-            model_cfg[key] = getattr(self.groot_config, key)
-        model_cfg["image_size"] = list(self.groot_config.image_size)
-        model_cfg["camera_names"] = list(self.groot_config.camera_names)
-        if not model_cfg.get("processor_path") and self.groot_config.processor_path:
-            model_cfg["processor_path"] = self.groot_config.processor_path
-        resolved_action = (
-            self.root_config.get("data", {}).get("transforms", {}).get("action")
-        )
+            model_cfg[key] = getattr(cfg, key)
+        model_cfg["image_size"] = list(cfg.image_size)
+        model_cfg["camera_names"] = list(cfg.camera_names)
+        if not model_cfg.get("processor_path") and cfg.processor_path:
+            model_cfg["processor_path"] = cfg.processor_path
+        resolved_action = self.root_config.get("data", {}).get("transforms", {}).get("action")
         if resolved_action is not None:
             data_cfg.setdefault("transforms", Config())["action"] = Config(dict(resolved_action))
-        data_cfg["mask_episode_padding"] = self.adapter.pipeline.mask_episode_padding
-        data_cfg["normalization"] = self.adapter.pipeline.normalization
-        if self.adapter.pipeline.norm_stats_path:
-            data_cfg["norm_stats_path"] = str(self.adapter.pipeline.norm_stats_path)
+        pipeline = self.adapter.pipeline
+        data_cfg["mask_episode_padding"] = pipeline.mask_episode_padding
+        data_cfg["normalization"] = pipeline.normalization
+        if pipeline.norm_stats_path:
+            data_cfg["norm_stats_path"] = str(pipeline.norm_stats_path)
 
     def build_train_dataloader(self, config):
         if self.mode != "train":

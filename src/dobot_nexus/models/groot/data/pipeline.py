@@ -64,6 +64,17 @@ def _integer_fps(value, field):
     return int(fps)
 
 
+def _dataset_fps(data):
+    fps = _integer_fps(data.get("fps"), "data.fps")
+    native_fps = _integer_fps(load_info(data["path"]).get("fps"), "dataset native fps")
+    if fps is not None and native_fps is not None and fps != native_fps:
+        raise ValueError(
+            f"data.fps={fps} must match the dataset's native fps={native_fps} "
+            "so action windows and normalization statistics use the same stride"
+        )
+    return fps
+
+
 class GrootPipeline:
     def __init__(self, root_config, model_config, *, processor=None, mode=None):
         self.root_config = root_config
@@ -152,15 +163,10 @@ class GrootPipeline:
             return Image.fromarray(resize_with_pad(array, h))
         return ImageOps.pad(Image.fromarray(array), (w, h), method=Image.Resampling.BILINEAR)
 
-    def _vision_language(self, images, prompts):
-        texts, all_images = [], []
-        for frames, prompt in zip(images, prompts, strict=True):
-            if not isinstance(prompt, str) or not prompt.strip():
-                raise ValueError("Every GR00T sample requires a non-empty task prompt")
-            if self.model_config.formalize_language:
-                prompt = re.sub(r"[^\w\s]", "", prompt.lower())
-            pictures = [self._image(frame) for frame in frames]
-            content = [{"type": "image", "image": image} for image in pictures]
+    def _chat_texts(self, pictures, prompts: list[str]) -> list[str]:
+        texts = []
+        for row, prompt in zip(pictures, prompts, strict=True):
+            content = [{"type": "image", "image": image} for image in row]
             content.append({"type": "text", "text": prompt})
             texts.append(
                 self.processor.apply_chat_template(
@@ -169,36 +175,46 @@ class GrootPipeline:
                     add_generation_prompt=False,
                 )
             )
-            all_images.extend(pictures)
-        processed = self.processor(text=texts, images=all_images, return_tensors="pt", padding=True)
-        ids = processed["input_ids"]
-        mask = processed.get("attention_mask")
+        return texts
+
+    def _fit_vl_capacity(
+        self, ids: torch.Tensor, mask: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        resolved_mask = torch.ones_like(ids) if mask is None else mask
         vl_attention = self.model_config.vl_self_attention_cfg or {}
         if vl_attention.get("num_layers", 0) > 0 and (
             vl_attention.get("positional_embeddings", "sinusoidal") == "sinusoidal"
         ):
             capacity = vl_attention.get("max_num_positional_embeddings", 512)
             if ids.shape[1] > capacity:
-                length = ids.shape[1] if mask is None else int(mask.bool().sum(1).max().item())
+                length = int(resolved_mask.bool().sum(1).max().item())
                 if length > capacity:
                     raise ValueError(
                         f"GR00T observation has {length} valid tokens, exceeding the "
                         f"VL self-attention positional embedding capacity of {capacity}"
                     )
-                # A processor can round the batch width up with extra left padding.
-                # Discard only padding so the physical sequence also fits the DiT table.
                 start = ids.shape[1] - capacity
-                if mask[:, :start].any():
+                if resolved_mask[:, :start].any():
                     raise ValueError("Expected left-padded VL tokens within positional capacity")
-                ids, mask = ids[:, start:], mask[:, start:]
+                ids, resolved_mask = ids[:, start:], resolved_mask[:, start:]
+        return ids, resolved_mask
+
+    def _process_chat(self, texts, images):
+        processed = self.processor(text=texts, images=images, return_tensors="pt", padding=True)
+        ids, mask = self._fit_vl_capacity(processed["input_ids"], processed.get("attention_mask"))
         return {
             "input_ids": ids,
-            "attention_mask": torch.ones_like(ids) if mask is None else mask,
+            "attention_mask": mask,
             "pixel_values": processed["pixel_values"],
             "image_grid_thw": processed["image_grid_thw"],
         }
 
-    def _encode(self, states, images, prompts, actions=None, pad_mask=None):
+    def _vision_language(self, images, prompts):
+        pictures = [[self._image(frame) for frame in row] for row in images]
+        texts = self._chat_texts(pictures, prompts)
+        return self._process_chat(texts, [image for row in pictures for image in row])
+
+    def _encode_states_and_actions(self, states, actions=None, pad_mask=None):
         cfg = self.model_config
         if self.stats is None:
             raise RuntimeError("Build the training dataloader or set data.norm_stats_path first")
@@ -241,7 +257,6 @@ class GrootPipeline:
             inputs["action"] = torch.zeros(shape, dtype=torch.float32)
             inputs["action"][..., : cfg.action_dim] = torch.as_tensor(scaled)
         return dict(
-            vl_input=self._vision_language(images, prompts),
             action_input=inputs,
             raw_state=torch.tensor(raw_state, dtype=torch.float32),
         )
@@ -254,26 +269,40 @@ class GrootPipeline:
         if not items:
             raise ValueError("Cannot collate an empty GR00T batch")
         images = [[frame[key] for key in cfg.camera_mapping.values()] for frame in items]
-        prompts = [self._prompt(frame) for frame in items]
+        prompts = [self._bc_prompt(self._prompt(frame)) for frame in items]
+        return dict(**self._encode_items(items), vl_input=self._vision_language(images, prompts))
+
+    def _encode_items(self, items):
         pad_key = self.action_key + "_is_pad"
         padding = None
         if self.mask_episode_padding and any(pad_key in frame for frame in items):
-            valid = np.zeros(cfg.action_horizon, dtype=bool)
+            valid = np.zeros(self.model_config.action_horizon, dtype=bool)
             padding = [frame.get(pad_key, valid) for frame in items]
-        return self._encode(
+        return self._encode_states_and_actions(
             [frame[self.state_key] for frame in items],
-            images,
-            prompts,
             [frame[self.action_key] for frame in items],
             padding,
         )
 
-    def encode_observation(self, observation):
-        frames = [
+    def _bc_prompt(self, prompt):
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("Every GR00T sample requires a non-empty task prompt")
+        if self.model_config.formalize_language:
+            return re.sub(r"[^\w\s]", "", prompt.lower())
+        return prompt
+
+    def _observation_frames(self, observation):
+        return [
             [observation.images[k][i] for k in self.model_config.camera_names]
             for i in range(observation.batch_size)
         ]
-        return self._encode(observation.state, frames, observation.prompt)
+
+    def encode_observation(self, observation):
+        prompts = [self._bc_prompt(task) for task in observation.prompt]
+        return dict(
+            **self._encode_states_and_actions(observation.state),
+            vl_input=self._vision_language(self._observation_frames(observation), prompts),
+        )
 
     def decode_actions(self, actions, raw_state):
         cfg = self.model_config
@@ -300,13 +329,6 @@ class GrootPipeline:
 
     def build_source(self):
         data = self.root_config["data"]
-        fps = _integer_fps(data.get("fps"), "data.fps")
-        native_fps = _integer_fps(load_info(data["path"]).get("fps"), "dataset native fps")
-        if fps is not None and native_fps is not None and fps != native_fps:
-            raise ValueError(
-                f"data.fps={fps} must match the dataset's native fps={native_fps} "
-                "so action windows and normalization statistics use the same stride"
-            )
         return build_source(
             data_path=data["path"],
             action_key=self.action_key,
@@ -314,7 +336,7 @@ class GrootPipeline:
             action_horizon=self.model_config.action_horizon,
             mask_episode_padding=self.mask_episode_padding,
             format_version_name=data.get("format_version", "auto"),
-            fps=fps,
+            fps=_dataset_fps(data),
             tolerance_s=data.get("tolerance_s", 1e-4),
         )
 

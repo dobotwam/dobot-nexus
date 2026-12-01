@@ -190,21 +190,14 @@ class Gr00tN1d7ActionHead(nn.Module):
         if not isinstance(memory_inputs, (tuple, list)) or len(memory_inputs) != 3:
             raise ValueError("GR00T Memory requires memory_inputs=(features, positions, mask).")
         features, positions, mask = memory_inputs
-        if (
-            not isinstance(features, torch.Tensor)
-            or not isinstance(positions, torch.Tensor)
-            or not isinstance(mask, torch.Tensor)
-            or features.ndim != 3
-            or positions.ndim != 3
-            or mask.ndim != 2
-            or features.shape[0] != batch_size
-            or features.shape[2] != 2048
-            or positions.shape != (batch_size, features.shape[1], 768)
-            or mask.shape != (batch_size, features.shape[1])
-            or features.shape[1] < 1
-            or mask.dtype != torch.bool
-        ):
-            raise ValueError("Invalid GR00T memory_inputs shapes or mask dtype.")
+        error = "Invalid GR00T memory_inputs shapes or mask dtype."
+        if not all(isinstance(t, torch.Tensor) for t in memory_inputs) or mask.ndim != 2:
+            raise ValueError(error)
+        batch, frames = mask.shape
+        if batch != batch_size or frames < 1 or mask.dtype != torch.bool:
+            raise ValueError(error)
+        if features.shape != (batch, frames, 2048) or positions.shape != (batch, frames, 768):
+            raise ValueError(error)
         if not mask.any(dim=-1).all():
             raise ValueError("GR00T Memory requires at least one valid frame per sample.")
         tokens = self.memory_encoder(

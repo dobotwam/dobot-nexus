@@ -41,12 +41,10 @@ def _validate_tensor_memory_inputs(
     for name, tensor, shape in expected:
         if not isinstance(tensor, torch.Tensor) or tuple(tensor.shape) != shape:
             raise ValueError(f"Memory {name} must be a Tensor with shape {shape}.")
-        if name == "mask":
-            if tensor.dtype != torch.bool:
-                raise ValueError("Memory mask must have dtype torch.bool.")
-        else:
-            if not tensor.is_floating_point() or not torch.isfinite(tensor).all():
-                raise ValueError(f"Memory {name} must contain finite floating-point values.")
+        if name != "mask" and (not tensor.is_floating_point() or not torch.isfinite(tensor).all()):
+            raise ValueError(f"Memory {name} must contain finite floating-point values.")
+    if mask.dtype != torch.bool:
+        raise ValueError("Memory mask must have dtype torch.bool.")
     if not mask.any(dim=-1).all():
         raise ValueError(
             "Memory requires at least the current frame; empty history is unsupported."
@@ -110,12 +108,8 @@ class MemoryDataAdapter(GrootDataAdapter):
     def encode_train_batch(self, raw_batch, device=None):
         result = super().encode_train_batch(raw_batch, device=device)
         batch_size = int(result["action_input"]["action"].shape[0])
-        raw_memory = None
-        if isinstance(raw_batch, dict):
-            raw_memory = raw_batch.get("memory")
-            if raw_memory is None:
-                raw_memory = result.get("model_kwargs", {}).get("memory_inputs")
-        else:
+        raw_memory = raw_batch.get("memory") if isinstance(raw_batch, dict) else None
+        if raw_memory is None:
             raw_memory = result.get("model_kwargs", {}).get("memory_inputs")
         if raw_memory is None:
             raise ValueError("GR00T Memory training batch is missing memory_inputs.")
@@ -126,18 +120,16 @@ class MemoryDataAdapter(GrootDataAdapter):
         }
         return result
 
-    def _history(self, observation) -> MemorySnapshot:
+    def encode_observation(self, observation) -> EncodedObservation:
         if not isinstance(observation, MemoryObservationBatch) or observation.memory is None:
             raise ValueError(
                 "Memory inference requires a MemoryObservationBatch from MemorySession."
             )
         observation.validate()
-        return observation.memory.validate(self.memory_config, observation.batch_size)
-
-    def encode_observation(self, observation) -> EncodedObservation:
-        history = self._history(observation)
+        tensors = _snapshot_to_tensors(
+            observation.memory, self.memory_config, observation.batch_size
+        )
         base = super().encode_observation(observation)
-        tensors = _snapshot_to_tensors(history, self.memory_config, observation.batch_size)
         return EncodedObservation(
             base.vl_input,
             base.action_input,

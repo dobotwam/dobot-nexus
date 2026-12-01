@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 
-import numpy as np
 import torch
 from torch.nn import functional as F
 
@@ -42,37 +41,20 @@ def route_vl_input(
     """Select per-sample base or conditioned VLM token sequences without copying pixels."""
     tokens = vl_input.get("input_ids")
     mask = vl_input.get("attention_mask")
-    if (
-        not isinstance(tokens, torch.Tensor)
-        or not isinstance(mask, torch.Tensor)
-        or not isinstance(condition_input_ids, torch.Tensor)
-        or not isinstance(condition_attention_mask, torch.Tensor)
-        or not isinstance(use_condition, torch.Tensor)
-        or tokens.ndim != 2
-        or tokens.dtype != torch.int64
-        or condition_input_ids.shape != tokens.shape
-        or condition_input_ids.dtype != tokens.dtype
-        or mask.shape != tokens.shape
-        or mask.dtype not in {torch.bool, torch.int64, torch.int32}
-        or condition_attention_mask.shape != tokens.shape
-        or condition_attention_mask.dtype != torch.bool
-        or use_condition.dtype != torch.bool
-        or use_condition.shape != (tokens.shape[0],)
-        or len(
-            {
-                v.device
-                for v in (
-                    tokens,
-                    mask,
-                    condition_input_ids,
-                    condition_attention_mask,
-                    use_condition,
-                )
-            }
-        )
-        != 1
-    ):
-        raise ValueError("RECAP condition token/mask batch shapes, dtypes or devices disagree.")
+    sequences = (tokens, mask, condition_input_ids, condition_attention_mask)
+    tensors = (*sequences, use_condition)
+    error = "RECAP condition token/mask batch shapes, dtypes or devices disagree."
+    if not all(isinstance(t, torch.Tensor) for t in tensors) or tokens.ndim != 2:
+        raise ValueError(error)
+    if len({t.device for t in tensors}) != 1 or any(t.shape != tokens.shape for t in sequences):
+        raise ValueError(error)
+    if tokens.dtype != torch.long or condition_input_ids.dtype != torch.long:
+        raise ValueError(error)
+    mask_types = (torch.bool, torch.int64, torch.int32)
+    if condition_attention_mask.dtype != torch.bool or mask.dtype not in mask_types:
+        raise ValueError(error)
+    if use_condition.dtype != torch.bool or use_condition.shape != (len(tokens),):
+        raise ValueError(error)
     routed_mask = torch.where(
         use_condition[:, None], condition_attention_mask, mask.bool()
     ).to(dtype=mask.dtype)
@@ -104,28 +86,6 @@ class ReCapPipeline(GrootPipeline):
             self.labels = read_policy_labels(directory, expected_index=index)
             self.label_rows = self.labels.row_lookup()
 
-    def _fit_vl_capacity(
-        self, ids: torch.Tensor, mask: torch.Tensor | None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        resolved_mask = torch.ones_like(ids) if mask is None else mask
-        vl_attention = self.model_config.vl_self_attention_cfg or {}
-        if vl_attention.get("num_layers", 0) > 0 and (
-            vl_attention.get("positional_embeddings", "sinusoidal") == "sinusoidal"
-        ):
-            capacity = vl_attention.get("max_num_positional_embeddings", 512)
-            if ids.shape[1] > capacity:
-                length = int(resolved_mask.bool().sum(1).max().item())
-                if length > capacity:
-                    raise ValueError(
-                        f"GR00T observation has {length} valid tokens, exceeding the "
-                        f"VL self-attention positional embedding capacity of {capacity}"
-                    )
-                start = ids.shape[1] - capacity
-                if resolved_mask[:, :start].any():
-                    raise ValueError("Expected left-padded VL tokens within positional capacity")
-                ids, resolved_mask = ids[:, start:], resolved_mask[:, start:]
-        return ids.to(dtype=torch.long), resolved_mask
-
     def _left_pad_pair(
         self,
         base_ids: torch.Tensor,
@@ -146,20 +106,6 @@ class ReCapPipeline(GrootPipeline):
             cond_mask = F.pad(cond_mask, (pad, 0), value=0)
         return base_ids, base_mask, cond_ids, cond_mask.bool()
 
-    def _chat_texts(self, pictures, prompts: list[str]) -> list[str]:
-        texts = []
-        for row, prompt in zip(pictures, prompts, strict=True):
-            content = [{"type": "image", "image": image} for image in row]
-            content.append({"type": "text", "text": prompt})
-            texts.append(
-                self.processor.apply_chat_template(
-                    [{"role": "user", "content": content}],
-                    tokenize=False,
-                    add_generation_prompt=False,
-                )
-            )
-        return texts
-
     def _encode_dual_vision_language(
         self, images, base_prompts: list[str], cond_prompts: list[str]
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
@@ -168,14 +114,8 @@ class ReCapPipeline(GrootPipeline):
         base_texts = self._chat_texts(pictures, base_prompts)
         cond_texts = self._chat_texts(pictures, cond_prompts)
 
-        base_processed = self.processor(
-            text=base_texts, images=all_images, return_tensors="pt", padding=True
-        )
-        base_ids, base_mask = self._fit_vl_capacity(
-            base_processed["input_ids"], base_processed.get("attention_mask")
-        )
-        pixel_values = base_processed["pixel_values"]
-        image_grid_thw = base_processed["image_grid_thw"]
+        vl_input = self._process_chat(base_texts, all_images)
+        image_grid_thw = vl_input["image_grid_thw"]
 
         image_token = getattr(self.processor, "image_token", None)
         image_proc = getattr(self.processor, "image_processor", None)
@@ -210,14 +150,9 @@ class ReCapPipeline(GrootPipeline):
             cond_processed["input_ids"], cond_processed.get("attention_mask")
         )
         base_ids, base_mask, cond_ids, cond_mask = self._left_pad_pair(
-            base_ids, base_mask, cond_ids, cond_mask
+            vl_input["input_ids"].long(), vl_input["attention_mask"], cond_ids.long(), cond_mask
         )
-        vl_input = {
-            "input_ids": base_ids,
-            "attention_mask": base_mask,
-            "pixel_values": pixel_values,
-            "image_grid_thw": image_grid_thw,
-        }
+        vl_input.update(input_ids=base_ids, attention_mask=base_mask)
         return vl_input, cond_ids, cond_mask
 
     def collate_items(self, items):
@@ -251,103 +186,23 @@ class ReCapPipeline(GrootPipeline):
                     formalize=cfg.formalize_language,
                 )
             )
-        pad_key = self.action_key + "_is_pad"
-        padding = None
-        if self.mask_episode_padding and any(pad_key in frame for frame in items):
-            valid = np.zeros(cfg.action_horizon, dtype=bool)
-            padding = [frame.get(pad_key, valid) for frame in items]
-        encoded = self._encode_states_and_actions(
-            [frame[self.state_key] for frame in items],
-            [frame[self.action_key] for frame in items],
-            padding,
-        )
+        encoded = self._encode_items(items)
         vl_input, cond_ids, cond_mask = self._encode_dual_vision_language(
             images, base_prompts, cond_prompts
         )
         return dict(
             vl_input=vl_input,
-            action_input=encoded["action_input"],
-            raw_state=encoded["raw_state"],
+            **encoded,
             positive=torch.tensor(positives, dtype=torch.bool),
             condition_input_ids=cond_ids,
             condition_attention_mask=cond_mask,
         )
 
-    def _encode_states_and_actions(self, states, actions=None, pad_mask=None):
-        cfg = self.model_config
-        if self.stats is None:
-            raise RuntimeError("Build the training dataloader or set data.norm_stats_path first")
-        from dobot_nexus.data import apply_action_transform, normalize
-
-        states = np.asarray(states)
-        if states.ndim == 2:
-            states = states[:, None, :]
-        if states.ndim != 3 or states.shape[-1] != cfg.state_dim:
-            raise ValueError(f"Expected state_dim={cfg.state_dim}, got shape {states.shape}")
-        if states.shape[1] != cfg.state_history_length:
-            raise ValueError(f"Expected state_history_length={cfg.state_history_length}")
-        raw_state = states[:, -1]
-        batch = len(states)
-        state = torch.zeros(batch, cfg.state_history_length, cfg.max_state_dim, dtype=torch.float32)
-        state[..., : cfg.state_dim] = torch.as_tensor(
-            normalize(states, self.stats["state"], mode=self.normalization)
-        )
-        shape = (batch, cfg.action_horizon, cfg.max_action_dim)
-        mask = torch.zeros(shape, dtype=torch.float32)
-        mask[..., : cfg.action_dim] = 1
-        if pad_mask is not None:
-            padded = torch.as_tensor(np.asarray(pad_mask), dtype=torch.bool)
-            if padded.shape != shape[:2]:
-                raise ValueError(f"Expected action padding mask shape {shape[:2]}")
-            mask[padded] = 0
-        inputs = dict(
-            state=state,
-            embodiment_id=torch.full((batch,), cfg.embodiment_id, dtype=torch.long),
-            embodiment_index=cfg.embodiment_id,
-            action_mask=mask,
-        )
-        if actions is not None:
-            actions = np.asarray(actions)
-            if actions.shape != (batch, cfg.action_horizon, cfg.action_dim):
-                raise ValueError(
-                    f"Expected actions [B,{cfg.action_horizon},{cfg.action_dim}], "
-                    f"got {actions.shape}"
-                )
-            transformed = apply_action_transform(actions, raw_state, self.action_transform)
-            scaled = normalize(transformed, self.stats["actions"], mode=self.normalization)
-            inputs["action"] = torch.zeros(shape, dtype=torch.float32)
-            inputs["action"][..., : cfg.action_dim] = torch.as_tensor(scaled)
-        return dict(
-            action_input=inputs,
-            raw_state=torch.tensor(raw_state, dtype=torch.float32),
-        )
-
     def encode_conditioned_observation(self, observation, condition: str):
-        frames = [
-            [observation.images[k][i] for k in self.model_config.camera_names]
-            for i in range(observation.batch_size)
-        ]
         prompts = [
             format_recap_prompt(task, condition, formalize=self.model_config.formalize_language)
             for task in observation.prompt
         ]
-        pictures = [[self._image(frame) for frame in row] for row in frames]
-        all_images = [image for row in pictures for image in row]
-        texts = self._chat_texts(pictures, prompts)
-        processed = self.processor(
-            text=texts, images=all_images, return_tensors="pt", padding=True
-        )
-        ids, mask = self._fit_vl_capacity(
-            processed["input_ids"], processed.get("attention_mask")
-        )
-        encoded = self._encode_states_and_actions(observation.state)
-        return dict(
-            vl_input={
-                "input_ids": ids,
-                "attention_mask": mask,
-                "pixel_values": processed["pixel_values"],
-                "image_grid_thw": processed["image_grid_thw"],
-            },
-            action_input=encoded["action_input"],
-            raw_state=encoded["raw_state"],
-        )
+        vl_input = self._vision_language(self._observation_frames(observation), prompts)
+        vl_input["input_ids"] = vl_input["input_ids"].long()
+        return dict(vl_input=vl_input, **self._encode_states_and_actions(observation.state))

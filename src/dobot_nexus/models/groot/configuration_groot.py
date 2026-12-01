@@ -84,40 +84,51 @@ def _checkpoint_directory(path):
     return path
 
 
+_OVERRIDE_HINT = "Set model.allow_artifact_codec_override=true for an intentional transfer"
+
+
+def _inherit_model_field(model, key, trained, *, training=False, allow_override=False):
+    requested = model.get(key)
+    if requested is not None and not allow_override and requested != trained:
+        if training:
+            raise ValueError(f"model.{key} conflicts with the Artifact. {_OVERRIDE_HINT}")
+        raise ValueError(f"Cannot override trained model.{key}={trained}")
+    if requested is None or not training:
+        model[key] = trained
+
+
 def _inherit_training_codec(config, model, root):
     saved = load_config(root / "config_resolved.yaml", expected_task="train")
     allow_override = model.get("allow_artifact_codec_override", False)
-    override_hint = "Set model.allow_artifact_codec_override=true for an intentional transfer"
     trained_tag = saved.model.get("embodiment_tag", "new_embodiment").lower()
     tag = str(model.get("embodiment_tag", trained_tag)).lower()
     if tag != trained_tag and not allow_override:
-        raise ValueError(f"model.embodiment_tag conflicts with the Artifact. {override_hint}")
+        raise ValueError(f"model.embodiment_tag conflicts with the Artifact. {_OVERRIDE_HINT}")
     model["embodiment_tag"] = tag
     if tag == trained_tag:
-        trained_id = saved.model.get("embodiment_id")
-        if model.get("embodiment_id") is None:
-            model["embodiment_id"] = trained_id
-        elif model["embodiment_id"] != trained_id and not allow_override:
-            raise ValueError(f"model.embodiment_id conflicts with the Artifact. {override_hint}")
+        _inherit_model_field(
+            model, "embodiment_id", saved.model.get("embodiment_id"),
+            training=True, allow_override=allow_override,
+        )
     for key in ("state_dim", "action_dim", "action_horizon", "image_size"):
-        default = getattr(GrootConfig, key)
-        trained_value = saved.model.get(key, default)
-        requested = model.get(key)
+        trained = saved.model.get(key, getattr(GrootConfig, key))
         if key == "image_size":
-            trained_value = tuple(trained_value)
-            if isinstance(requested, list):
-                requested = tuple(requested)
-        if requested is None or (not allow_override and is_template_default(config, "model", key)):
-            model[key] = trained_value
-        elif not allow_override and requested != trained_value:
-            raise ValueError(f"model.{key} conflicts with the Artifact. {override_hint}")
+            trained = tuple(trained)
+            if isinstance(model.get(key), list):
+                model[key] = tuple(model[key])
+        if not allow_override and is_template_default(config, "model", key):
+            model[key] = trained
+        else:
+            _inherit_model_field(
+                model, key, trained, training=True, allow_override=allow_override
+            )
     if "formalize_language" in saved.model:
         model.setdefault("formalize_language", saved.model["formalize_language"])
     data = config.setdefault("data", {})
     if not allow_override and data.get("normalization") not in (
         None, saved.data.get("normalization", "quantile")
     ):
-        raise ValueError(f"data.normalization conflicts with the Artifact. {override_hint}")
+        raise ValueError(f"data.normalization conflicts with the Artifact. {_OVERRIDE_HINT}")
     trained = saved.data.get("transforms", {}).get("action", {"type": "absolute"})
     action = data.get("transforms", {}).get("action", {})
     if not isinstance(action, Mapping):
@@ -128,7 +139,7 @@ def _inherit_training_codec(config, model, root):
         try:
             _validate_action_override(action, trained)
         except ValueError as exc:
-            raise ValueError(f"{exc}. {override_hint}") from exc
+            raise ValueError(f"{exc}. {_OVERRIDE_HINT}") from exc
     trained_type = trained.get("type", "absolute").lower()
     if str(action.get("type", trained_type)).lower() == trained_type:
         action = {**trained, **action}
@@ -256,34 +267,20 @@ def _artifact_configs(config, model):
         model[key] = trained
     core = _read_config(deployment / "groot_config.json")
     _normalize_attention_configs(core)
-    backbone_config = None
-    if (deployment / "backbone_config.json").is_file():
-        backbone_config = _read_config(deployment / "backbone_config.json")
+    backbone_path = deployment / "backbone_config.json"
+    backbone_config = _read_config(backbone_path) if backbone_path.is_file() else None
     for key in (
-        "max_state_dim",
-        "max_action_dim",
-        "select_layer",
-        "embodiment_id",
-        "backbone_embedding_dim",
+        "max_state_dim", "max_action_dim", "select_layer", "embodiment_id", "backbone_embedding_dim"
     ):
         trained = saved.model[key]
         if metadata.get(key) != trained or core.get(key, trained) != trained:
             raise ValueError(f"Artifact {key} disagrees with its saved configuration")
-        if model.get(key) is not None and model[key] != trained:
-            raise ValueError(f"Cannot override trained model.{key}={trained}")
-        model[key] = trained
-    # Restore the exact public image and language codec used to train these weights.
+        _inherit_model_field(model, key, trained)
     for key in (
-        "embodiment_tag",
-        "state_dim",
-        "action_dim",
-        "action_horizon",
-        "state_history_length",
+        "embodiment_tag", "state_dim", "action_dim", "action_horizon", "state_history_length"
     ):
         if key in saved.model:
-            if model.get(key) is not None and model[key] != saved.model[key]:
-                raise ValueError(f"Cannot override trained model.{key}")
-            model[key] = saved.model[key]
+            _inherit_model_field(model, key, saved.model[key])
     for key in model.keys() & core.keys():
         if model[key] != core[key]:
             raise ValueError(f"Cannot override trained model.{key}")
@@ -381,12 +378,8 @@ class GrootConfig(Gr00tN1d7CoreConfig):
                 )
             index = EMBODIMENT_TAG_TO_PROJECTOR_INDEX[tag]
         cameras = data.get("field_mapping", {}).get("images")
-        if (
-            not isinstance(cameras, Mapping)
-            or not cameras
-            or not all(
-                isinstance(k, str) and k and isinstance(v, str) and v for k, v in cameras.items()
-            )
+        if not isinstance(cameras, Mapping) or not cameras or not all(
+            isinstance(name, str) and name for pair in cameras.items() for name in pair
         ):
             raise ValueError("data.field_mapping.images must map public names to dataset features")
         camera_names = model.get("camera_names")
@@ -394,7 +387,8 @@ class GrootConfig(Gr00tN1d7CoreConfig):
             not isinstance(camera_names, (list, tuple)) or list(camera_names) != list(cameras)
         ):
             raise ValueError("model.camera_names must match data.field_mapping.images in order")
-        precision = model.get("precision", config.get("runtime", {}).get("precision", "bf16"))
+        runtime = config.get("runtime", {})
+        precision = model.get("precision", runtime.get("precision", "bf16"))
         values.update(
             backbone_config=backbone_config,
             embodiment_tag=tag,
@@ -415,9 +409,9 @@ class GrootConfig(Gr00tN1d7CoreConfig):
         if mode == "train":
             if result.parameter_torch_dtype != torch.float32:
                 raise ValueError("GR00T training requires model.parameter_precision=fp32")
-            if _dtype(config.get("runtime", {}).get("precision", precision)) != result.torch_dtype:
+            if _dtype(runtime.get("precision", precision)) != result.torch_dtype:
                 raise ValueError("model.precision and runtime.precision must match")
-            fsdp = config.get("runtime", {}).get("fsdp", {})
+            fsdp = runtime.get("fsdp", {})
             enabled = fsdp.get("enabled", False)
             if enabled == "auto":
                 enabled = resolve_training_runtime(config).fsdp.enabled
@@ -428,20 +422,10 @@ class GrootConfig(Gr00tN1d7CoreConfig):
     def validate(self):
         _ = self.torch_dtype, self.parameter_torch_dtype
         for key in (
-            "max_state_dim",
-            "max_action_dim",
-            "state_dim",
-            "action_dim",
-            "action_horizon",
-            "state_history_length",
-            "backbone_embedding_dim",
-            "hidden_size",
-            "input_embedding_dim",
-            "max_num_embodiments",
-            "num_steps",
-            "attend_text_every_n_blocks",
-            "max_seq_len",
-            "num_timestep_buckets",
+            "max_state_dim", "max_action_dim", "state_dim", "action_dim",
+            "action_horizon", "state_history_length", "backbone_embedding_dim",
+            "hidden_size", "input_embedding_dim", "max_num_embodiments", "num_steps",
+            "attend_text_every_n_blocks", "max_seq_len", "num_timestep_buckets",
         ):
             value = getattr(self, key)
             if type(value) is not int or value < 1:

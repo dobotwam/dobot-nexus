@@ -16,7 +16,6 @@ from torch import nn
 from torch.nn import functional as F
 
 from ..torch_core.attention import configure_cuda_sdpa_for_groot
-from .feature_store import content_sha256
 
 _SIGLIP_VARIANTS = {
     "mu": {"width": 32, "depth": 1, "mlp_dim": 128, "num_heads": 2},
@@ -353,16 +352,14 @@ class TorchFrameTokenEncoder:
         checkpoint_path = Path(checkpoint)
         if not checkpoint_path.is_file():
             raise FileNotFoundError(f"Memory vision checkpoint not found: {checkpoint_path}")
-        if expected_sha256 and content_sha256(checkpoint_path) != expected_sha256:
+        raw = checkpoint_path.read_bytes()
+        if expected_sha256 and hashlib.sha256(raw).hexdigest() != expected_sha256:
             raise ValueError("Memory vision content fingerprint mismatch.")
         self.device = torch.device(device)
         self.batch_size = batch_size
         variant = self._default_variant if _variant is None else _variant
         with torch.device("meta"):
             model = SigLIPViT(variant=variant, num_classes=2048)
-        raw = checkpoint_path.read_bytes()
-        if expected_sha256 and hashlib.sha256(raw).hexdigest() != expected_sha256:
-            raise ValueError("Memory vision content fingerprint mismatch.")
         with np.load(io.BytesIO(raw), allow_pickle=False) as archive:
             load_vision_state(archive, model)
         configure_frozen_siglip(model)

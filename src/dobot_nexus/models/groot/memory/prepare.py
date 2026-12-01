@@ -26,10 +26,9 @@ def _strict_int(value, name: str) -> int:
 
 def prepare_features(config, *, device: str = "cuda:0", batch_size: int = 16, processor=None):
     from dobot_nexus.data.images import convert_image
-    from dobot_nexus.data.lerobot import load_info
 
     from ..configuration_groot import GrootConfig
-    from ..data.pipeline import GrootPipeline, _integer_fps
+    from ..data.pipeline import GrootPipeline, _dataset_fps
     from .configuration import MODEL_TARGET, resolve_config
     from .feature_store import history_image_field, write_episode
     from .torch_vision import TorchFrameTokenEncoder
@@ -57,12 +56,6 @@ def prepare_features(config, *, device: str = "cuda:0", batch_size: int = 16, pr
         processor = SimpleNamespace(tokenizer=SimpleNamespace(padding_side="left"))
     pipeline = GrootPipeline(config, model_cfg, processor=processor, mode="train")
     image_key = history_image_field(pipeline, memory.camera)
-    fps = _integer_fps(data.get("fps"), "data.fps")
-    native_fps = _integer_fps(load_info(data["path"]).get("fps"), "dataset native fps")
-    if fps is not None and native_fps is not None and fps != native_fps:
-        raise ValueError(
-            f"data.fps={fps} must match the dataset's native fps={native_fps}"
-        )
     source = build_source(
         data_path=data["path"],
         action_key=pipeline.action_key,
@@ -70,7 +63,7 @@ def prepare_features(config, *, device: str = "cuda:0", batch_size: int = 16, pr
         action_horizon=1,
         mask_episode_padding=False,
         format_version_name=data.get("format_version", "auto"),
-        fps=fps,
+        fps=_dataset_fps(data),
         tolerance_s=float(data.get("tolerance_s", 1e-4)),
     )
     if not len(source):
