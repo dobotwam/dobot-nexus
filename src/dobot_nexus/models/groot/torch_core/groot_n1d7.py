@@ -304,11 +304,14 @@ class Gr00tN1d7ActionHead(nn.Module):
             raise ValueError(
                 f"action_mask shape {tuple(mask.shape)} must match actions {tuple(actions.shape)}"
             )
-        masked_actions = actions * mask.to(actions.dtype)
+        mask_bool = mask.bool()
+        if not torch.isfinite(actions[mask_bool]).all():
+            raise ValueError("Unmasked actions must be finite.")
+        masked_actions = torch.where(mask_bool, actions, torch.zeros_like(actions))
         sa_mask = torch.cat(
             (
                 torch.ones((len(actions), 1), dtype=torch.bool, device=actions.device),
-                mask.bool().any(dim=-1),
+                mask_bool.any(dim=-1),
             ),
             dim=1,
         )
@@ -340,8 +343,10 @@ class Gr00tN1d7ActionHead(nn.Module):
             raise ValueError(
                 f"action_mask shape {tuple(mask.shape)} must match prediction {tuple(pred.shape)}"
             )
-        action_loss = F.mse_loss(pred.float(), velocity.float(), reduction="none") * mask
-        total, count = action_loss.sum(), mask.float().sum()
+        action_loss = torch.where(
+            mask_bool, F.mse_loss(pred.float(), velocity.float(), reduction="none"), 0.0
+        )
+        total, count = action_loss.sum(), mask_bool.sum()
         if self.training and dist.is_initialized():
             # DDP and FSDP average gradients across ranks. Weight each valid action element equally.
             totals = torch.stack((total.detach(), count.detach()))
