@@ -15,6 +15,7 @@ from dobot_nexus.core.contracts import ObservationBatch, RTCGuidanceOptions, Sam
 from dobot_nexus.models.pi05.configuration_pi05 import Pi05Config
 from dobot_nexus.models.pi05.data.pipeline import Pi05Pipeline
 from dobot_nexus.models.pi05.modeling_pi05 import Pi05Model
+from dobot_nexus.models.pi05.rltoken.modeling_stage1 import Pi05RLTokenModel
 from dobot_nexus.models.pi05.torch_core import gemma, siglip
 from dobot_nexus.models.pi05.torch_core.pi0_config import Pi0Config as CoreConfig
 
@@ -79,6 +80,12 @@ class Pi05RTCTest(unittest.TestCase):
         }
         (self.root / "stats.json").write_text(json.dumps(stats))
 
+    def test_rltoken_provider_uses_unconditioned_reference_sampling(self):
+        cfg = config(self.root, "train")
+        with self.assertRaisesRegex(ValueError, "Stage 1.*model.rtc"):
+            Pi05RLTokenModel.from_config(cfg, mode="train")
+        self.assertEqual(Pi05RLTokenModel.rtc_modes, ())
+
     def test_prefix_encoding_anchors_to_current_state(self):
         state = np.array([[0.0] * 4, [1.0] * 4], np.float32)
         for kind in ("absolute", "delta"):
@@ -138,7 +145,11 @@ class Pi05RTCTest(unittest.TestCase):
         )
         torch.testing.assert_close(zero, baseline)
         with patch.object(core, "embed_suffix", wraps=core.embed_suffix) as embed:
-            core.compute_loss(obs, raw["actions"], rtc_delays=torch.tensor([2, 4]), **args)
+            loss, prefix, mask = core.compute_loss(
+                obs, raw["actions"], rtc_delays=torch.tensor([2, 4]), _return_prefix=True, **args
+            )
+        self.assertEqual(loss.shape, baseline.shape)
+        self.assertEqual(prefix.shape[:2], mask.shape)
         timestep = embed.call_args.args[2]
         torch.testing.assert_close(
             timestep,

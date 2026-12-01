@@ -18,13 +18,22 @@ from dobot_nexus.core.contracts import TrainOutput
 from dobot_nexus.models.pi05.configuration_pi05 import _torch_dtype
 from dobot_nexus.models.pi05.modeling_pi05 import Pi05Model
 
+from dobot_nexus.modules.rtc import TrainRTCConfig
+
 from .data_adapter import Pi05RLDataAdapter
 from .features import extract_features, feature_spec, select_token_prefix
 
 
 class Pi05RLTokenModel(Pi05Model):
+    # This provider samples a reference while extracting features in one forward.
+    # InferencePolicy can blend decoded actions, but the sampler has no native RTC modes.
+    rtc_modes = ()
+
     def __init__(self, config, *, mode):
         config = clone_config(config)
+        if mode == "train" and TrainRTCConfig.from_mapping(config.model.get("rtc")).enabled:
+            raise ValueError("RLToken Stage 1 does not support training-time model.rtc.")
+
         if mode == "infer" and config.model.get("artifact"):
             trained = load_config(resolve_artifact(config.model.artifact) / "config_resolved.yaml")
             config.model["rltoken"] = trained.model.rltoken

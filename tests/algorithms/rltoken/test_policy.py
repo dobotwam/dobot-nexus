@@ -5,13 +5,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from dobot_nexus.algorithms.rltoken.artifacts import retain_feature_bundle, write_model_bundle
 from dobot_nexus.algorithms.rltoken.identity import content_digest
 from dobot_nexus.algorithms.rltoken.policy import RLTokenPolicy
 from dobot_nexus.core.config import _wrap
-from dobot_nexus.core.contracts import SamplingOptions
+from dobot_nexus.core.contracts import RTCGuidanceOptions, SamplingOptions
 from dobot_nexus.inference.policy import InferencePolicy
 
 from .fakes import TinyFeatureModel, observation
@@ -183,6 +184,24 @@ class PolicyTest(unittest.TestCase):
             shutil.rmtree(moved / "deployment/features")
             with self.assertRaisesRegex(FileNotFoundError, "feature manifest"):
                 InferencePolicy(inference)
+
+    def test_rtc_blends_decoded_actions_and_rejects_native_modes(self):
+        policy = InferencePolicy(self.make_config())
+        obs = observation()
+        plain = policy.predict_chunk(obs, SamplingOptions(seed=4))
+        prefix = np.full((1, 1, 2), 0.25, dtype=np.float32)
+        for mode in ("blend", "auto", "prefix", "guided"):
+            with self.subTest(mode=mode):
+                rtc = RTCGuidanceOptions(mode=mode, prefix_actions=prefix, inference_delay=1)
+                options = SamplingOptions(seed=4, rtc=rtc)
+                if mode in ("prefix", "guided"):
+                    with self.assertRaisesRegex(ValueError, "does not support native RTC"):
+                        policy.predict_chunk(obs, options)
+                else:
+                    result = policy.predict_chunk(obs, options)
+                    np.testing.assert_array_equal(result.actions[:, :1], prefix)
+                    np.testing.assert_array_equal(result.actions[:, 1:], plain.actions[:, 1:])
+                    self.assertEqual(result.aux["rtc"]["mode"], "blend")
 
     def test_learner_does_not_construct_provider_or_offline_loader(self):
         policy = RLTokenPolicy(self.make_config(), mode="train")
