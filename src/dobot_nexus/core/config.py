@@ -4,8 +4,8 @@ import ast
 import copy
 import os
 import re
-import weakref
 from collections.abc import Mapping
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -20,73 +20,16 @@ _CHECKOUT_GROOT_TRAIN_TEMPLATE = (
 )
 _GROOT_STOCK_DEFAULTS = {
     "model": {"state_dim": 14, "action_dim": 14, "action_horizon": 40, "image_size": [256, 256]},
-    "data.transforms.action": {"type": "absolute"},
+    "data": {"transforms": {"action": {"type": "absolute"}}},
 }
 
 
-def _list_write(method):
-    def write(items, *args, **kwargs):
-        if not items.owners:
-            return method(items, *args, **kwargs)
-        before = list(items)
-        succeeded = False
-        try:
-            result = method(items, *args, **kwargs)
-            succeeded = True
-            return result
-        finally:
-            # An iterator passed to extend (or a sort comparison) can fail mid-write.
-            if succeeded or items != before:
-                for ref, key in items.owners:
-                    keys = ref()
-                    if keys is not None:
-                        keys.discard(key)
-                items.owners.clear()
-
-    return write
-
-
-class _TemplateList(list):
-    """An in-place edit to a template list is an explicit write to its field."""
-
-    def __init__(self, values):
-        super().__init__(values)
-        self.owners = []
-
-    def __reduce__(self):
-        # The copied or unpickled Config registers its own keys.
-        return type(self), (list(self),)
-
-    __setitem__ = _list_write(list.__setitem__)
-    __delitem__ = _list_write(list.__delitem__)
-    __iadd__ = _list_write(list.__iadd__)
-    __imul__ = _list_write(list.__imul__)
-    append = _list_write(list.append)
-    clear = _list_write(list.clear)
-    extend = _list_write(list.extend)
-    insert = _list_write(list.insert)
-    pop = _list_write(list.pop)
-    remove = _list_write(list.remove)
-    reverse = _list_write(list.reverse)
-    sort = _list_write(list.sort)
-
-
 class Config(dict):
-    """A recursively wrapped mapping with attribute access."""
+    """A mapping with attribute access and per-field stock template origins."""
 
-    def __new__(cls, *args, **kwargs):
-        # Pickle can populate a dict subclass before calling __init__.
-        instance = super().__new__(cls)
-        object.__setattr__(instance, "_template_keys", set())
-        # A whole-mapping assignment makes its subtree explicit.
-        object.__setattr__(instance, "_assigned_mappings", set())
-        return instance
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args)
-        if args and isinstance(args[0], Config):
-            self._copy_origins(args[0])
-        self.update(kwargs)
+    @cached_property
+    def _template_keys(self) -> set[str]:
+        return set()
 
     def __getattr__(self, key: str) -> Any:
         try:
@@ -94,63 +37,19 @@ class Config(dict):
         except KeyError as exc:
             raise AttributeError(key) from exc
 
-    def __setattr__(self, key: str, value: Any) -> None:
-        self[key] = value
-
-    def _mark_template_keys(self, keys):
-        self._template_keys.update(keys)
-        for key in keys:
-            value = self[key]
-            if isinstance(value, list):
-                if not isinstance(value, _TemplateList):
-                    value = _TemplateList(value)
-                    dict.__setitem__(self, key, value)
-                value.owners.append((weakref.ref(self._template_keys), key))
-
-    def _copy_origins(self, source):
-        self._mark_template_keys(source._template_keys)
-        self._assigned_mappings.update(source._assigned_mappings)
-
-    def _forget(self, key):
-        self._template_keys.discard(key)
-        self._assigned_mappings.discard(key)
-
     def __setitem__(self, key, value):
-        # Attribute/subscript |= writes the same updated mapping back to its parent.
-        if isinstance(value, Mapping) and key in self and self[key] is value:
+        # Python writes the same child back after cfg.section |= overrides.
+        if isinstance(value, Mapping) and value is self.get(key):
             return
-        self._set_explicit(key, value)
-
-    def _set_explicit(self, key, value):
-        if isinstance(value, Mapping) and _contains_template_defaults(value):
-            value = _wrap(value, preserve_keys=True)
         super().__setitem__(key, value)
-        self._forget(key)
-        if isinstance(value, Mapping):
-            self._assigned_mappings.add(key)
+        self._template_keys.discard(key)
 
-    def __delitem__(self, key):
-        super().__delitem__(key)
-        self._forget(key)
-
-    def pop(self, key, *default):
-        value = super().pop(key, *default)
-        self._forget(key)
-        return value
-
-    def popitem(self):
-        key, value = super().popitem()
-        self._forget(key)
-        return key, value
-
-    def clear(self):
-        super().clear()
-        self._template_keys.clear()
-        self._assigned_mappings.clear()
+    __setattr__ = __setitem__
 
     def update(self, *args, **kwargs):
-        for key, value in dict(*args, **kwargs).items():
-            self[key] = value
+        values = dict(*args, **kwargs)
+        super().update(values)
+        self._template_keys.difference_update(values)
 
     def __ior__(self, other):
         self.update(other)
@@ -159,30 +58,24 @@ class Config(dict):
     def __or__(self, other):
         if not isinstance(other, Mapping):
             return NotImplemented
-        return _union(self, other)
+        result = Config({**self, **other})
+        result._template_keys.update(self._template_keys.difference(other))
+        if isinstance(other, Config):
+            result._template_keys.update(other._template_keys.difference(self))
+        return result
 
     def __ror__(self, other):
         if not isinstance(other, Mapping):
             return NotImplemented
-        return _union(other, self)
+        return Config(other) | self
 
-    def copy(self) -> Config:
-        return type(self)(self)
+    def copy(self):
+        return self | {}
 
     def setdefault(self, key, default=None):
         if key not in self:
             self[key] = default
         return self[key]
-
-    def __reduce__(self):
-        # Restore values before their provenance for pickle, copy and deepcopy.
-        return type(self), (), (dict(self), self._template_keys, self._assigned_mappings)
-
-    def __setstate__(self, state):
-        values, keys, assigned = state
-        dict.update(self, values)
-        self._mark_template_keys(keys)
-        self._assigned_mappings.update(assigned)
 
     def get_path(self, path: str, default: Any = None) -> Any:
         value: Any = self
@@ -193,58 +86,36 @@ class Config(dict):
         return value
 
 
-def _union(left: Mapping, right: Mapping) -> Config:
-    """Preserve origins of untouched Config fields and make replacements explicit."""
-    if isinstance(left, Config):
-        result = left.copy()
-    else:
-        result = Config()
-        result.update(left)
-    for key, value in right.items():
-        if key in left or not isinstance(right, Config):
-            result._set_explicit(key, value)
-        else:
-            dict.__setitem__(result, key, value)
-    if isinstance(right, Config):
-        result._mark_template_keys(right._template_keys.difference(left))
-        result._assigned_mappings.update(right._assigned_mappings.difference(left))
-    return result
-
-
 def is_template_default(mapping: Mapping, key: str, *nested: str) -> bool:
-    """Check a field's origin, including explicit subtree replacements along a nested path."""
-    for child in nested:
-        if isinstance(mapping, Config) and key in mapping._assigned_mappings:
+    """Whether a field still carries its stock training-template value."""
+    for part in (key, *nested):
+        if not isinstance(mapping, Config) or part not in mapping._template_keys:
             return False
-        mapping = mapping.get(key)
-        if not isinstance(mapping, Mapping):
-            return False
-        key = child
-    return isinstance(mapping, Config) and key in mapping._template_keys
+        mapping = mapping.get(part)
+    # The image size is mutable. Check its contents as well as its origin.
+    if part == "image_size":
+        return mapping == _GROOT_STOCK_DEFAULTS["model"]["image_size"]
+    return mapping is not None and not isinstance(mapping, Mapping)
 
 
-def _contains_template_defaults(value: Any) -> bool:
-    if isinstance(value, Config) and value._template_keys:
-        return True
+def _mark_stock_defaults(node: Config, defaults: Mapping) -> None:
+    for key, stock in defaults.items():
+        value = node.get(key)
+        if isinstance(stock, dict) and isinstance(value, Config):
+            _mark_stock_defaults(value, stock)
+        elif value != stock:
+            continue
+        node._template_keys.add(key)
+
+
+def _wrap(value: Any, *, clone: bool = False) -> Any:
     if isinstance(value, Mapping):
-        return any(_contains_template_defaults(item) for item in value.values())
-    if isinstance(value, (list, tuple)):
-        return any(_contains_template_defaults(item) for item in value)
-    return False
-
-
-def _wrap(value: Any, *, clone: bool = False, preserve_keys: bool = False) -> Any:
-    if isinstance(value, Mapping):
-        values = {}
-        for key, item in value.items():
-            field = key if preserve_keys else str(key)
-            values[field] = _wrap(item, clone=clone, preserve_keys=preserve_keys)
-        result = Config(values)
+        result = Config({str(key): _wrap(item, clone=clone) for key, item in value.items()})
         if clone and isinstance(value, Config):
-            result._copy_origins(value)
+            result._template_keys.update(value._template_keys)
         return result
     if isinstance(value, (list, tuple)):
-        items = [_wrap(item, clone=clone, preserve_keys=preserve_keys) for item in value]
+        items = [_wrap(item, clone=clone) for item in value]
         return tuple(items) if isinstance(value, tuple) and not clone else items
     if clone:
         return str(value) if isinstance(value, Path) else copy.deepcopy(value)
@@ -254,25 +125,19 @@ def _wrap(value: Any, *, clone: bool = False, preserve_keys: bool = False) -> An
 def to_plain_dict(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {str(key): to_plain_dict(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [to_plain_dict(item) for item in value]
-    if isinstance(value, tuple):
+    if isinstance(value, (tuple, list)):
         return [to_plain_dict(item) for item in value]
     if isinstance(value, Path):
         return str(value)
     return value
 
 
-def _resolve_env_string(value: str) -> str:
-    def replace(match: re.Match[str]) -> str:
-        name = match.group(1)
-        default = match.group(2)
-        resolved = os.getenv(name, default)
-        if resolved is None:
-            raise ValueError(f"Environment variable {name!r} is required.")
-        return resolved
-
-    return _ENV_PATTERN.sub(replace, value)
+def _env_value(match: re.Match[str]) -> str:
+    name, default = match.groups()
+    resolved = os.getenv(name, default)
+    if resolved is None:
+        raise ValueError(f"Environment variable {name!r} is required.")
+    return resolved
 
 
 def resolve_environment(value: Any) -> Any:
@@ -280,21 +145,19 @@ def resolve_environment(value: Any) -> Any:
         resolved = {key: resolve_environment(item) for key, item in value.items()}
         if isinstance(value, Config):
             resolved = Config(resolved)
-            resolved._copy_origins(value)
+            resolved._template_keys.update(value._template_keys)
         return resolved
     if isinstance(value, list):
         return [resolve_environment(item) for item in value]
     if isinstance(value, str):
-        return _resolve_env_string(value)
+        return _ENV_PATTERN.sub(_env_value, value)
     return value
 
 
 def parse_override(value: str) -> Any:
     lowered = value.lower()
-    if lowered == "true":
-        return True
-    if lowered == "false":
-        return False
+    if lowered in {"true", "false"}:
+        return lowered == "true"
     if lowered in {"null", "none"}:
         return None
     try:
@@ -315,8 +178,8 @@ def apply_overrides(config: dict[str, Any], overrides: list[str] | None) -> dict
         for part in parts[:-1]:
             child = target.get(part)
             if child is None:
-                child = Config() if isinstance(target, Config) else {}
-                target[part] = child
+                target[part] = Config() if isinstance(target, Config) else {}
+                child = target[part]
             if not isinstance(child, dict):
                 raise ValueError(f"Override path {key!r} crosses non-mapping field {part!r}.")
             target = child
@@ -340,76 +203,9 @@ def resolve_autocast(config: Mapping[str, Any]) -> str:
 
 
 def resolve_checkpoint_artifact(checkpoint: Any) -> Path | None:
-    if not isinstance(checkpoint, (str, Path)) or not str(checkpoint).strip():
-        return None
-    expanded = Path(checkpoint).expanduser()
-    if not expanded.is_absolute():
-        expanded = Path.cwd() / expanded
-    if expanded.name in {"", ".", ".."}:
-        lexical = expanded.resolve()
-    else:
-        lexical = expanded.parent.resolve() / expanded.name
-    variants: list[Path] = []
-    seen: set[Path] = set()
-    current = lexical
-    for _ in range(40):
-        if current in seen:
-            break
-        seen.add(current)
-        variants.append(current)
-        if not current.is_symlink():
-            break
-        hop = Path(os.readlink(current))
-        if not hop.is_absolute():
-            hop = current.parent / hop
-        current = (
-            hop.resolve() if hop.name in {"", ".", ".."} else (hop.parent.resolve() / hop.name)
-        )
-    resolved = lexical.resolve()
-    if resolved not in seen:
-        variants.append(resolved)
+    from .artifacts import resolve_checkpoint_artifact as resolve
 
-    def is_artifact_root(directory: Path) -> bool:
-        return (
-            (directory / "manifest.yaml").is_file()
-            or (directory / "deployment/groot_config.json").is_file()
-            or (directory / "deployment/memory/vision.npz").is_file()
-            or (
-                (directory / "config_resolved.yaml").is_file()
-                and (directory / "deployment").is_dir()
-            )
-        )
-
-    for path in variants:
-        if path.is_dir():
-            if is_artifact_root(path):
-                return path
-            if path.parts[-2:] == ("deployment", "pytorch") and is_artifact_root(path.parents[1]):
-                return path.parents[1]
-            if (
-                path.name == "deployment"
-                and (path / "groot_config.json").is_file()
-                and is_artifact_root(path.parent)
-            ):
-                return path.parent
-        elif path.is_file():
-            if (
-                path.parts[-3:] == ("deployment", "pytorch", "full_weights.pt")
-                and is_artifact_root(path.parents[2])
-            ):
-                return path.parents[2]
-            if path.parts[-2:] == ("deployment", "full_weights.pt") and is_artifact_root(
-                path.parents[1]
-            ):
-                return path.parents[1]
-    for path in variants:
-        if path.is_file() and is_artifact_root(path.parent):
-            return path.parent
-    return None
-
-
-def _is_artifact_checkpoint(checkpoint: Any) -> bool:
-    return resolve_checkpoint_artifact(checkpoint) is not None
+    return resolve(checkpoint)
 
 
 def validate_config(config: Mapping[str, Any], expected_task: str | None = None) -> None:
@@ -433,7 +229,7 @@ def validate_config(config: Mapping[str, Any], expected_task: str | None = None)
         value = model.get(key)
         if value is None and (
             (task == "infer" and model.get("artifact"))
-            or (task == "train" and _is_artifact_checkpoint(model.get("checkpoint")))
+            or (task == "train" and resolve_checkpoint_artifact(model.get("checkpoint")))
         ):
             continue  # The Artifact supplies the public dimensions.
         if type(value) is not int or value <= 0:
@@ -479,7 +275,6 @@ def _merge_config(base: Config, overlay: dict[str, Any]) -> Config:
         key = str(raw_key)
         if isinstance(value, dict) and isinstance(base.get(key), Config):
             _merge_config(base[key], value)
-            base._template_keys.discard(key)
         else:
             base[key] = _wrap(value)
     return base
@@ -514,12 +309,7 @@ def _read_config(
     if "extends" not in payload:
         config = _wrap(payload)
         if _is_groot_stock_template(path, raw_bytes):
-            for section, defaults in _GROOT_STOCK_DEFAULTS.items():
-                node = config.get_path(section)
-                if isinstance(node, Config):
-                    node._mark_template_keys(
-                        [key for key, stock in defaults.items() if node.get(key) == stock]
-                    )
+            _mark_stock_defaults(config, _GROOT_STOCK_DEFAULTS)
         return config
     if not allow_extends:
         raise ValueError(f"Resolved config cannot use extends: {path}")
@@ -586,9 +376,7 @@ def clone_config(config: Mapping[str, Any]) -> Config:
 def resolve_training_runtime(config: Mapping[str, Any], *, world_size: int | None = None) -> Config:
     """Resolve auto launch settings without importing Torch or mutating the input.
 
-    The shell launcher supplies its planned process count; training workers use
-    WORLD_SIZE from torchrun. Persist the returned settings before saving a run
-    so checkpoint compatibility checks use the actual execution strategy.
+    The launcher supplies its planned process count and workers read torchrun's WORLD_SIZE.
     """
     resolve_autocast(config)
     if world_size is None:

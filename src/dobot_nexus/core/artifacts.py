@@ -152,6 +152,72 @@ def _save_manifest(payload: dict[str, Any], path: Path) -> None:
     temporary.replace(path)
 
 
+def resolve_checkpoint_artifact(checkpoint: Any) -> Path | None:
+    """Find the Artifact owning a checkpoint directory, weight file or symlink."""
+    if not isinstance(checkpoint, (str, Path)) or not str(checkpoint).strip():
+        return None
+    expanded = Path(checkpoint).expanduser()
+    if expanded.name in {"", ".", ".."}:
+        lexical = expanded.resolve()
+    else:
+        lexical = expanded.parent.resolve() / expanded.name
+    variants: list[Path] = []
+    current = lexical
+    for _ in range(40):
+        if current in variants:
+            break
+        variants.append(current)
+        if not current.is_symlink():
+            break
+        hop = current.readlink()
+        if not hop.is_absolute():
+            hop = current.parent / hop
+        current = (
+            hop.resolve() if hop.name in {"", ".", ".."} else (hop.parent.resolve() / hop.name)
+        )
+    resolved = lexical.resolve()
+    if resolved not in variants:
+        variants.append(resolved)
+
+    def is_artifact_root(directory: Path) -> bool:
+        return (
+            (directory / "manifest.yaml").is_file()
+            or (directory / "deployment/groot_config.json").is_file()
+            or (directory / "deployment/memory/vision.npz").is_file()
+            or (
+                (directory / "config_resolved.yaml").is_file()
+                and (directory / "deployment").is_dir()
+            )
+        )
+
+    for path in variants:
+        if path.is_dir():
+            if is_artifact_root(path):
+                return path
+            if path.parts[-2:] == ("deployment", "pytorch") and is_artifact_root(path.parents[1]):
+                return path.parents[1]
+            if (
+                path.name == "deployment"
+                and (path / "groot_config.json").is_file()
+                and is_artifact_root(path.parent)
+            ):
+                return path.parent
+        elif path.is_file():
+            if (
+                path.parts[-3:] == ("deployment", "pytorch", "full_weights.pt")
+                and is_artifact_root(path.parents[2])
+            ):
+                return path.parents[2]
+            if path.parts[-2:] == ("deployment", "full_weights.pt") and is_artifact_root(
+                path.parents[1]
+            ):
+                return path.parents[1]
+    for path in variants:
+        if path.is_file() and is_artifact_root(path.parent):
+            return path.parent
+    return None
+
+
 def resolve_artifact(path: str | Path) -> Path:
     candidate = Path(path).expanduser().resolve()
     active = _verified_snapshot.get()
