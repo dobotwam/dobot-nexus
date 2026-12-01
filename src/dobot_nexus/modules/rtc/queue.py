@@ -98,7 +98,7 @@ class ActionChunkQueue:
         cursor_at_submit: int,
         generation_at_submit: int,
         valid_mask: np.ndarray | None = None,
-        override_delay: int | None = None,
+        override_delay: int | np.integer | None = None,
     ) -> tuple[bool, int]:
         """Atomically swap in a background-computed chunk aligned by steps consumed since submit.
 
@@ -107,7 +107,11 @@ class ActionChunkQueue:
             completely overtaken by execution before completion, or no valid steps remain after
             ``consumed_delay`` under ``valid_mask``.
         """
-        if override_delay is not None and (type(override_delay) is not int or override_delay < 0):
+        if override_delay is not None and (
+            isinstance(override_delay, bool)
+            or not isinstance(override_delay, int | np.integer)
+            or int(override_delay) < 0
+        ):
             raise ValueError("override_delay must be a non-negative integer.")
         arr = _validated_chunk(actions)
         if valid_mask is not None:
@@ -116,7 +120,7 @@ class ActionChunkQueue:
             if self._generation != generation_at_submit:
                 return False, 0
             consumed = (
-                override_delay
+                int(override_delay)
                 if override_delay is not None
                 else max(0, self._cursor - int(cursor_at_submit))
             )

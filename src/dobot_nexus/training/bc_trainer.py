@@ -258,7 +258,9 @@ class BCTrainer:
         accum_valid_tokens = 0.0
         accum_ref_tokens = 0.0
 
-        ref_tok = float(max(int(config.get("data", {}).get("batch_size", 1)), 1))
+        unwrapped = self.runtime.unwrap_model(model)
+        horizon = max(int(getattr(getattr(unwrapped, "policy_spec", None), "action_horizon", 1)), 1)
+        ref_tok = float(max(int(config.get("data", {}).get("batch_size", 1)), 1) * horizon)
         while global_step < max_steps:
             try:
                 raw_batch = next(iterator)
@@ -273,7 +275,6 @@ class BCTrainer:
 
             effective_masked_loss: float | None = None
             with self.runtime.accumulate(model):
-                unwrapped = self.runtime.unwrap_model(model)
                 batch = unwrapped.adapter.encode_train_batch(raw_batch, self.runtime.device)
                 with self.runtime.autocast():
                     output = model(batch)
