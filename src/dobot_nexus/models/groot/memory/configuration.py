@@ -80,6 +80,8 @@ def resolve_config(config, *, mode: str) -> tuple[Config, MemoryConfig]:
             if reference:
                 model["memory_reference_sha256"] = reference
         else:
+            if model.get("memory_initialization", "base") == "base":
+                model["memory_initialization"] = "trained"
             allow_override = _bool(
                 model.get("allow_artifact_codec_override", False),
                 "model.allow_artifact_codec_override",

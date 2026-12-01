@@ -99,6 +99,10 @@ def _inherit_model_field(model, key, trained, *, training=False, allow_override=
 
 def _inherit_training_codec(config, model, root):
     saved = load_config(root / "config_resolved.yaml", expected_task="train")
+    if (root / "manifest.yaml").is_file():
+        _validate_artifact_codec(saved, load_manifest(root)["model"])
+    if (root / "manifest.json").is_file():
+        _validate_artifact_codec(saved, _read_config(root / "manifest.json")["model"])
     allow_override = model.get("allow_artifact_codec_override", False)
     trained_tag = saved.model.get("embodiment_tag", "new_embodiment").lower()
     tag = str(model.get("embodiment_tag", trained_tag)).lower()
@@ -242,13 +246,7 @@ def _normalize_attention_configs(model):
             model[section] = options
 
 
-def _artifact_configs(config, model):
-    root = resolve_artifact(model["artifact"])
-    deployment = root / "deployment"
-    saved = load_config(root / "config_resolved.yaml", expected_task="train")
-    manifest = load_manifest(root)
-    metadata = manifest["model"]
-    validate_artifact_data_overrides(config.get("data", {}), saved.data)
+def _validate_artifact_codec(saved, metadata):
     if metadata.get("normalization") != saved.data.get("normalization", "quantile"):
         raise ValueError("Artifact normalization disagrees with its saved configuration")
     images = saved.data.get("field_mapping", {}).get("images")
@@ -256,12 +254,33 @@ def _artifact_configs(config, model):
         raise ValueError("Artifact camera_names disagree with the saved data.field_mapping.images")
     if saved.model.get("camera_names", list(images)) != list(images):
         raise ValueError("Artifact model.camera_names disagree with the saved camera order")
-    for key, default in (("image_size", [256, 256]), ("formalize_language", False)):
+    for key in (
+        "max_state_dim", "max_action_dim", "select_layer", "backbone_embedding_dim",
+        "embodiment_id", "embodiment_tag", "state_dim", "action_dim", "action_horizon",
+    ):
+        if metadata.get(key) != saved.model.get(key):
+            raise ValueError(f"Artifact {key} disagrees with its saved configuration")
+    for key, default in (
+        ("image_size", [256, 256]), ("formalize_language", False), ("state_history_length", 1)
+    ):
         trained = saved.model.get(key, default)
         if key == "formalize_language":
             trained = _bool(trained, "model.formalize_language")
         if metadata.get(key, trained) != trained:
             raise ValueError(f"Artifact {key} disagrees with its saved configuration")
+
+
+def _artifact_configs(config, model):
+    root = resolve_artifact(model["artifact"])
+    deployment = root / "deployment"
+    saved = load_config(root / "config_resolved.yaml", expected_task="train")
+    manifest = load_manifest(root)
+    _validate_artifact_codec(saved, manifest["model"])
+    validate_artifact_data_overrides(config.get("data", {}), saved.data)
+    for key, default in (("image_size", [256, 256]), ("formalize_language", False)):
+        trained = saved.model.get(key, default)
+        if key == "formalize_language":
+            trained = _bool(trained, "model.formalize_language")
         if key in model and model[key] != trained:
             raise ValueError(f"Cannot override trained model.{key}")
         model[key] = trained
@@ -273,7 +292,7 @@ def _artifact_configs(config, model):
         "max_state_dim", "max_action_dim", "select_layer", "embodiment_id", "backbone_embedding_dim"
     ):
         trained = saved.model[key]
-        if metadata.get(key) != trained or core.get(key, trained) != trained:
+        if core.get(key, trained) != trained:
             raise ValueError(f"Artifact {key} disagrees with its saved configuration")
         _inherit_model_field(model, key, trained)
     for key in (

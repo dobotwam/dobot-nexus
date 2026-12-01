@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from dobot_nexus.core.config import load_config
+from dobot_nexus.core.config import clone_config, load_config, save_config
 from dobot_nexus.core.contracts import ObservationBatch
 from dobot_nexus.models.groot.configuration_groot import GrootConfig
 from dobot_nexus.models.groot.modeling_groot import GrootModel
@@ -261,6 +261,14 @@ from dobot_nexus.models.groot.torch_core.groot_n1d7 import Gr00tN1d7Core
             with self.assertRaisesRegex(ValueError, "finite"):
                 evaluate(actions.masked_fill(mask, value))
 
+        pred = actions.detach().masked_fill(~mask, float("nan")).requires_grad_()
+        inputs["action"] = actions
+        with patch.object(model.core_model.action_head, "_velocity", return_value=pred):
+            loss = model.core_model.compute_loss(batch["vl_input"], inputs)["loss"]
+        (grad,) = torch.autograd.grad(loss, pred)
+        self.assertTrue(torch.isfinite(grad).all())
+        self.assertFalse(grad[~mask].any())
+
     def test_action_encoder_selects_each_samples_embodiment(self):
         from dobot_nexus.models.groot.torch_core.embodiment_mlp import MultiEmbodimentActionEncoder
 
@@ -429,14 +437,24 @@ from dobot_nexus.models.groot.torch_core.groot_n1d7 import Gr00tN1d7Core
 
         overrides = [f"model.checkpoint={artifact}"]
         stock = load_config("groot", overrides, expected_task="train")
-        resolved = GrootConfig.from_config(stock, mode="train")
+        resumed = clone_config(stock)
+        resumed.train.resume_from = str(artifact)
+        resolved = GrootConfig.from_config(resumed, mode="train")
         self.assertEqual(resolved.action_horizon, 2)
-        self.assertEqual(stock.data.transforms.action.type, "delta")
+        self.assertEqual(resumed.data.transforms.action.type, "delta")
         explicit = load_config(
             "groot", overrides + ["model.action_horizon=40"], expected_task="train"
         )
         with self.assertRaisesRegex(ValueError, "action_horizon.*allow_artifact_codec_override"):
             GrootConfig.from_config(explicit, mode="train")
+
+        sidecar = artifact / "config_resolved.yaml"
+        saved = load_config(sidecar)
+        saved.model.embodiment_id += 1
+        save_config(saved, sidecar)
+        for cfg, mode in ((stock, "train"), (infer, "infer")):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "embodiment_id"):
+                GrootConfig.from_config(cfg, mode=mode)
 
 
 def tiny_diffusion_config():

@@ -336,9 +336,9 @@ class Gr00tN1d7ActionHead(nn.Module):
             raise ValueError(
                 f"action_mask shape {tuple(mask.shape)} must match prediction {tuple(pred.shape)}"
             )
-        action_loss = torch.where(
-            mask_bool, F.mse_loss(pred.float(), velocity.float(), reduction="none"), 0.0
-        )
+        velocity = velocity.float()
+        pred_f32 = torch.where(mask_bool, pred.float(), velocity)
+        action_loss = F.mse_loss(pred_f32, velocity, reduction="none")
         total, count = action_loss.sum(), mask_bool.sum()
         if self.training and dist.is_initialized():
             # DDP and FSDP average gradients across ranks. Weight each valid action element equally.

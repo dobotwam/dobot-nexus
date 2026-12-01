@@ -240,3 +240,10 @@ class GrootMemoryTest(unittest.TestCase):
             reply = conn.infer({**obs, "protocol": "nexus", "step_index": 1})
             self.assertEqual(reply["actions"].shape, (1, 2, 2))
             self.assertEqual(conn.infer({"reset": True}), {"reset_finished": True})
+
+            weights = artifact / manifest["files"]["weights"]
+            torch.save(base.state_dict(), weights)
+            cfg.model.checkpoint = str(weights)
+            cfg.model.memory["vision_checkpoint"] = str(artifact / manifest["files"]["memory_vision"])
+            with self.assertRaisesRegex(RuntimeError, "Missing GR00T checkpoint keys: .*memory"):
+                GrootMemoryModel(cfg, mode="train", processor=StubProcessor())

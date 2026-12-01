@@ -289,8 +289,6 @@ class GrootModel(BaseVLAModule):
             name = strip_prefixes(key)
             if name in result:
                 raise RuntimeError(f"Duplicate GR00T deployment key {name}")
-            if tensor.is_floating_point() and not torch.isfinite(tensor).all():
-                raise RuntimeError(f"Non-finite GR00T deployment tensor {key}")
             result[name] = tensor
         if {v.dtype for v in result.values() if v.is_floating_point()} != {torch.float32}:
             raise RuntimeError("GR00T deployment requires non-empty FP32 master weights")

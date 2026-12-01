@@ -8,7 +8,7 @@ from typing import Any
 import torch
 
 from dobot_nexus.core.artifacts import ArtifactManager, resume_fingerprint
-from dobot_nexus.core.config import Config
+from dobot_nexus.core.config import clone_config
 from dobot_nexus.core.contracts import TrainOutput, TrainResult
 from dobot_nexus.core.experiment import Experiment, save_run_config
 from dobot_nexus.core.import_utils import build_model
@@ -150,7 +150,8 @@ class BCTrainer:
         if resume_from:
             # Model validation and DCP restoration must see the same checkpoint if "auto" moves.
             last_checkpoint = resolve_resume_checkpoint(self.experiment.run_dir, resume_from)
-            config = Config(config, train=Config(config.train, resume_from=str(last_checkpoint)))
+            config = clone_config(config)
+            config.train.resume_from = str(last_checkpoint)
         model = build_model(config, mode="train")
         data_loader = model.build_train_dataloader(config)
         save_run_config(config, self.experiment.run_dir, runtime=self.runtime)
