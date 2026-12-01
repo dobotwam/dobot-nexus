@@ -127,6 +127,10 @@ class MemorySession:
                 "MemorySession does not support inference.rtc.async_execution=true; "
                 "use synchronous RTC overlap instead."
             )
+        if not 0 < options.execute_steps <= policy.spec.action_horizon:
+            raise ValueError("execute_steps must be between 1 and the policy action horizon.")
+        if options.rtc is not None:
+            options.rtc.validate_horizon(policy.spec.action_horizon)
         if any(
             type(n) is not int or n < 1
             for n in (max_environments, max_history_bytes, max_batch_frames)
