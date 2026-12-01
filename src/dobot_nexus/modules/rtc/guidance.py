@@ -7,7 +7,7 @@ from collections.abc import Callable
 
 import torch
 
-from .blending import numpy_prefix_weights
+from .configuration import PREFIX_SCHEDULES
 
 
 def get_prefix_weights(
@@ -25,10 +25,26 @@ def get_prefix_weights(
     - Steps [start, end): smooth decay from 1.0 -> 0.0 according to ``schedule``
     - Steps [end, action_horizon): weight = 0.0 (freshly generated postfix)
     """
-    weights = numpy_prefix_weights(
-        inference_delay, execution_horizon, action_horizon, schedule=schedule
-    )
-    return torch.as_tensor(weights, device=device, dtype=dtype)
+    if action_horizon <= 0:
+        raise ValueError(f"action_horizon must be positive, got {action_horizon}.")
+    if inference_delay < 0 or execution_horizon < 0:
+        raise ValueError("inference_delay and execution_horizon must be non-negative.")
+    schedule = str(schedule).lower()
+    if schedule not in PREFIX_SCHEDULES:
+        raise ValueError(f"schedule must be one of {PREFIX_SCHEDULES}, got {schedule!r}.")
+
+    end = min(int(execution_horizon), action_horizon)
+    start = min(int(inference_delay), end)
+    weights = torch.zeros(action_horizon, device=device, dtype=dtype)
+    weights[:start] = 1
+    if schedule == "ones":
+        weights[start:end] = 1
+    elif schedule != "zeros" and end > start:
+        ramp = torch.linspace(1, 0, end - start + 2, device=device, dtype=torch.float32)[1:-1]
+        if schedule == "exp":
+            ramp = ramp * ramp.expm1() / (math.e - 1)
+        weights[start:end] = ramp
+    return weights
 
 
 def compute_guidance_weight(
@@ -45,15 +61,14 @@ def compute_guidance_weight(
         )
     t = torch.as_tensor(time, device=device, dtype=torch.float32)
     tau = 1.0 - t
-    cap = torch.tensor(float(max_guidance_weight), device=t.device, dtype=torch.float32)
 
     safe_tau = tau.clamp(min=1e-6, max=1.0 - 1e-6)
     one_minus_tau = 1.0 - safe_tau
     one_minus_tau_sq = one_minus_tau.square()
     inv_r2 = (one_minus_tau_sq + safe_tau.square()) / one_minus_tau_sq
     raw_weight = (one_minus_tau / safe_tau) * inv_r2
-    clipped = torch.minimum(raw_weight, cap)
-    weight = torch.where((tau <= 1e-6) | (tau >= 1.0 - 1e-6), cap, clipped)
+    clipped = raw_weight.clamp(max=max_guidance_weight)
+    weight = clipped.masked_fill((tau <= 1e-6) | (tau >= 1.0 - 1e-6), max_guidance_weight)
     return weight.to(dtype=dtype)
 
 
@@ -180,7 +195,11 @@ def guided_denoise_step(
         with torch.enable_grad():
             x_in = x_base.requires_grad_(True)
             v_t = denoiser_fn(x_in)
-            t_f32 = torch.as_tensor(time, device=x_base.device, dtype=torch.float32)
+            t_f32 = (
+                time.to(device=x_base.device, dtype=torch.float32)
+                if isinstance(time, torch.Tensor)
+                else torch.full((), time, device=x_base.device, dtype=torch.float32)
+            )
             if t_f32.is_inference():
                 t_f32 = t_f32.clone()
             while t_f32.ndim < x_in.ndim:
@@ -195,12 +214,10 @@ def guided_denoise_step(
             )[0]
 
         beta = compute_guidance_weight(
-            time.clone() if isinstance(time, torch.Tensor) and time.is_inference() else time,
+            t_f32,
             max_guidance_weight=max_guidance_weight,
             device=x_base.device,
             dtype=torch.float32,
         )
-        while beta.ndim < v_t.ndim:
-            beta = beta.unsqueeze(-1)
         guided_v = (v_t.float() - beta * correction.float()).to(dtype=v_t.dtype)
         return guided_v.detach()

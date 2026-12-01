@@ -258,6 +258,7 @@ class BCTrainer:
         accum_valid_tokens = 0.0
         accum_ref_tokens = 0.0
 
+        ref_tok = float(max(int(config.get("data", {}).get("batch_size", 1)), 1))
         while global_step < max_steps:
             try:
                 raw_batch = next(iterator)
@@ -286,20 +287,19 @@ class BCTrainer:
                 )
                 if valid_tok is not None and total_tok is not None:
                     v_cnt = float(valid_tok.detach().float().item())
-                    t_cnt = float(total_tok.detach().float().item())
-                    backward_loss = output.loss.float() * (v_cnt / max(t_cnt, 1.0))
+                    backward_loss = output.loss.float() * (v_cnt / ref_tok)
                     self.runtime.require_finite(backward_loss, label="training loss")
                     self.runtime.backward(backward_loss)
                     accum_weighted_loss += float(output.loss.detach().float().item()) * v_cnt
                     accum_valid_tokens += v_cnt
-                    accum_ref_tokens += t_cnt
+                    accum_ref_tokens += ref_tok
                 else:
                     self.runtime.require_finite(output.loss, label="training loss")
                     self.runtime.backward(output.loss)
 
                 if not self.runtime.sync_gradients:
                     continue
-                if accum_valid_tokens > 0.0:
+                if accum_ref_tokens > 0.0:
                     stats_vec = torch.tensor(
                         [accum_weighted_loss, accum_valid_tokens, accum_ref_tokens],
                         device=self.runtime.device,

@@ -136,7 +136,8 @@ class RTCSessionTest(unittest.TestCase):
                         [session.act(observation()).item() for _ in range(3)], [10, 11, 12]
                     )
                     self.assertTrue(started.wait(timeout=5))
-                    self.assertEqual(session.act(observation()).item(), 13)
+                    action, remaining = session.act_with_remaining(observation())
+                    self.assertEqual((action.item(), remaining), (13, 2))
                 finally:
                     release.set()
                 session._pending.future.result(timeout=5)
@@ -176,7 +177,9 @@ class RTCSessionTest(unittest.TestCase):
         with TestClient(create_app(policy, token="")) as client:
             session = client.post("/sessions").json()
             request = {**session, "observation": obs}
-            self.assertEqual(client.post("/act", json=request).json()["action"], [[10]])
+            self.assertEqual(
+                client.post("/act", json=request).json(), {"action": [[10]], "remaining_steps": 2}
+            )
             chunk = client.post("/predict", json={"observation": obs}).json()["actions"]
             self.assertEqual(chunk[0][0], [20])
             self.assertEqual(client.post("/act", json=request).json()["action"], [[11]])
@@ -184,13 +187,16 @@ class RTCSessionTest(unittest.TestCase):
 
 class PartitionModel(DummyVLAModule):
     def build_train_dataloader(self, config):
-        return [(torch.tensor(1.5), torch.tensor(8)), (torch.tensor(3.5), torch.tensor(2))]
+        return [
+            (torch.full((3, 4), 1.5), torch.tensor(8)),
+            (torch.full((1, 4), 3.5), torch.tensor(2)),
+        ]
 
     def training_step(self, batch):
         target, valid = batch
         return TrainOutput(
-            loss=(self.scale - target).square(),
-            aux={"loss_valid_tokens": valid, "loss_total_tokens": torch.tensor(8)},
+            loss=(self.scale - target).square().mean(),
+            aux={"loss_valid_tokens": valid, "loss_total_tokens": torch.tensor(target.numel())},
         )
 
 
@@ -208,7 +214,7 @@ class RTCTrainingTest(unittest.TestCase):
                         "action_dim": 1,
                         "action_horizon": 4,
                     },
-                    "data": {"batch_size": 2},
+                    "data": {"batch_size": 3, "drop_last": False},
                     "runtime": {"launcher": "local", "device": "cpu", "precision": "fp32"},
                     "optim": {"name": "adamw", "lr": 0.001, "weight_decay": 0},
                     "scheduler": {"name": "constant"},

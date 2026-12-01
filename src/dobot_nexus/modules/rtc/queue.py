@@ -107,6 +107,8 @@ class ActionChunkQueue:
             completely overtaken by execution before completion, or no valid steps remain after
             ``consumed_delay`` under ``valid_mask``.
         """
+        if override_delay is not None and (type(override_delay) is not int or override_delay < 0):
+            raise ValueError("override_delay must be a non-negative integer.")
         arr = _validated_chunk(actions)
         if valid_mask is not None:
             _validate_mask(valid_mask, arr.shape[:2])
@@ -114,7 +116,7 @@ class ActionChunkQueue:
             if self._generation != generation_at_submit:
                 return False, 0
             consumed = (
-                int(override_delay)
+                override_delay
                 if override_delay is not None
                 else max(0, self._cursor - int(cursor_at_submit))
             )

@@ -194,8 +194,11 @@ def create_app(
             observation = _observation_from_json(request["observation"])
             with lock:
                 session = lookup(request, to_close)
-            action = session.act(observation)
-            return {"action": _jsonable(action), "remaining_steps": session.remaining_steps}
+            if hasattr(session, "act_with_remaining"):
+                action, remaining = session.act_with_remaining(observation)
+            else:
+                action, remaining = session.act(observation), session.remaining_steps
+            return {"action": _jsonable(action), "remaining_steps": remaining}
         except HTTPException:
             raise
         except Exception as exc:

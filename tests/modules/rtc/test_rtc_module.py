@@ -20,6 +20,7 @@ from dobot_nexus.modules.rtc import (
     get_prefix_weights,
     guided_denoise_step,
     masked_rtc_loss,
+    numpy_prefix_weights,
     pin_prefix_actions,
     prepare_rtc_flow_targets,
     reduce_masked_rtc_partitions,
@@ -128,6 +129,8 @@ class RTCGuidanceTest(unittest.TestCase):
     def test_weight_schedules(self):
         for schedule in ("exp", "linear", "ones", "zeros"):
             weights = get_prefix_weights(3, 8, 12, schedule=schedule)
+            expected = numpy_prefix_weights(3, 8, 12, schedule=schedule)
+            np.testing.assert_allclose(weights.numpy(), expected, rtol=1e-6)
             torch.testing.assert_close(weights[:3], torch.ones(3))
             torch.testing.assert_close(weights[8:], torch.zeros(4))
             self.assertTrue((weights.diff() <= 0).all())
@@ -194,6 +197,9 @@ class RTCQueueTest(unittest.TestCase):
         np.testing.assert_array_equal(leftover.ravel(), [1, 2])
         self.assertEqual(queue.get().item(), 1)
         at_submit = dict(cursor_at_submit=cursor, generation_at_submit=generation)
+        for delay in (-1, 1.5, True):
+            with self.assertRaisesRegex(ValueError, "override_delay"):
+                queue.merge_async(chunk, **at_submit, override_delay=delay)
         self.assertEqual(queue.merge_async(chunk + 10, **at_submit, valid_mask=mask), (True, 1))
         self.assertEqual([queue.get().item(), queue.get().item()], [11, 12])
         self.assertTrue(queue.empty)

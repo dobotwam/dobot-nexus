@@ -78,6 +78,10 @@ class _SessionState:
         self._seed = options.seed
         self._lock = RLock()
 
+    def act_with_remaining(self, observation: ObservationBatch | dict) -> tuple[np.ndarray, int]:
+        with self._lock:
+            return self.act(observation), self.remaining_steps
+
     def _validate_observation(self, observation: ObservationBatch | dict) -> ObservationBatch:
         canonical = ObservationBatch.from_value(observation)
         identity = (tuple(canonical.env_ids or []), tuple(canonical.prompt))
