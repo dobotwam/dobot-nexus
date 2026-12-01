@@ -154,7 +154,6 @@ class BCTrainer:
             config.train.resume_from = str(last_checkpoint)
         model = build_model(config, mode="train")
         data_loader = model.build_train_dataloader(config)
-        save_run_config(config, self.experiment.run_dir, runtime=self.runtime)
         seed_dataloader(data_loader, base_seed)
         optimizer = _build_optimizer(config, model)
         scheduler = _build_scheduler(config, optimizer)
@@ -238,8 +237,6 @@ class BCTrainer:
             iterator = chain(() if first_batch is sentinel else (first_batch,), iterator)
             restore_worker_generator(data_loader, restored_data["generator_states"])
             restore_rng_state(restored["rng_state"])
-            if (write_config := getattr(self.experiment, "write_resolved_config", None)) is not None:
-                write_config(config)
             if self.runtime.is_main_process:
                 self.experiment.logger.info(
                     "Resumed checkpoint=%s step=%d data_epoch=%d batches_in_epoch=%d",
@@ -250,6 +247,12 @@ class BCTrainer:
                 )
         else:
             iterator = self.runtime.iter_dataloader(data_loader, epoch=data_epoch)
+        # Model data preparation may resolve dimensions and asset paths. On resume,
+        # publish those values only after the checkpoint and loader state validate.
+        save_run_config(
+            config, self.experiment.run_dir, runtime=self.runtime,
+            write_config=getattr(self.experiment, "write_resolved_config", None),
+        )
         if resume_from:
             with preserve_rng_state():
                 self.tracker.resume(global_step)

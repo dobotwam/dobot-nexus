@@ -86,3 +86,19 @@ class ExperimentTest(unittest.TestCase):
                         save_run_config(config, experiment.run_dir, runtime=runtime)
                 write.assert_called_once()
             self.assertEqual(path.read_bytes(), original)
+
+    def test_failed_resume_keeps_previous_config_and_releases_writer(self):
+        from tests.test_checkpoint_resume import _config
+
+        with tempfile.TemporaryDirectory() as root:
+            config = _config(root, name="resume", max_steps=1)
+            checkpoint = BCTrainer(config).run().checkpoint
+            path = Path(config.exp.run_dir) / "config_resolved.yaml"
+            original = path.read_bytes()
+            config.train.resume_from = checkpoint
+            config.optim.lr *= 2
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                BCTrainer(config).run()
+            self.assertEqual(path.read_bytes(), original)
+            with Experiment.from_config(config) as retry:
+                self.assertFalse(retry.resolved_config_written)

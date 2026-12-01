@@ -3,7 +3,6 @@ from __future__ import annotations
 import fcntl
 import logging
 import os
-import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -12,16 +11,26 @@ from tempfile import NamedTemporaryFile
 from dobot_nexus.core.config import Config, save_config
 
 
-def save_run_config(config: Config, run_dir: Path, *, runtime=None) -> None:
+def _write_run_config(config, run_dir):
+    (run_dir / "logs").mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=run_dir, prefix=".config_resolved.", delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        save_config(config, staged)
+        staged.replace(run_dir / "config_resolved.yaml")
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def save_run_config(config: Config, run_dir: Path, *, runtime=None, write_config=None) -> None:
     """Publish the run config on rank zero and report write failures to every rank."""
     error = None
     if runtime is None or runtime.is_main_process:
         try:
-            (run_dir / "logs").mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=run_dir, prefix=".config-") as staging:
-                staged = Path(staging) / "config_resolved.yaml"
-                save_config(config, staged)
-                staged.replace(run_dir / staged.name)
+            if write_config is None:
+                _write_run_config(config, run_dir)
+            else:
+                write_config(config)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
     if runtime is not None:
@@ -44,14 +53,8 @@ class Experiment:
     def write_resolved_config(self, config=None):
         if self._writer_pid != os.getpid():
             return
-        with NamedTemporaryFile(dir=self.run_dir, prefix=".config_resolved.", delete=False) as tmp:
-            path = Path(tmp.name)
-        try:
-            save_config(self.config if config is None else config, path)
-            os.replace(path, self.run_dir / "config_resolved.yaml")
-            self.resolved_config_written = True
-        finally:
-            path.unlink(missing_ok=True)
+        _write_run_config(self.config if config is None else config, self.run_dir)
+        self.resolved_config_written = True
 
     def close(self):
         if self._file_handler is not None:
