@@ -85,8 +85,7 @@ class PolicySession:
         self.policy = policy
         self.options = options
         self._buffer: np.ndarray | None = None
-        self._full_chunk: np.ndarray | None = None
-        self._valid_mask: np.ndarray | None = None
+        self._valid_prefix: np.ndarray | None = None
         self._cursor = 0
         self._batch_size: int | None = None
         self._seed = options.seed
@@ -108,8 +107,7 @@ class PolicySession:
     def _reset(self, seed=None):
         self._identity = None
         self._buffer = None
-        self._full_chunk = None
-        self._valid_mask = None
+        self._valid_prefix = None
         self._cursor = 0
         self._batch_size = None
         if seed is not None:
@@ -120,13 +118,9 @@ class PolicySession:
 
     def _build_rtc_options(self) -> RTCGuidanceOptions | None:
         rtc = self.options.rtc
-        if rtc is None or not rtc.enabled or self._full_chunk is None:
+        if rtc is None or not rtc.enabled or self._valid_prefix is None:
             return None
-        leftover_raw = self._full_chunk[:, self._cursor :]
-        leftover_mask = (
-            None if self._valid_mask is None else self._valid_mask[:, self._cursor :]
-        )
-        leftover = _valid_action_prefix(leftover_raw, leftover_mask)
+        leftover = self._valid_prefix[:, self._cursor :]
         if leftover.shape[1] == 0:
             return None
         delay = int(rtc.inference_delay or 0)
@@ -173,16 +167,11 @@ class PolicySession:
             # Staged sessions can safely share this immutable, session-owned chunk.
             full = np.array(output.actions, dtype=np.float32, order="C", copy=True)
             full.setflags(write=False)
-            valid = _valid_action_prefix(full, output.valid_mask)
-            if valid.shape[1] == 0:
-                raise ValueError("Policy returned an invalid action at step 0 (valid_mask).")
-            self._full_chunk = full
-            self._valid_mask = (
-                None
-                if output.valid_mask is None
-                else np.array(output.valid_mask, dtype=np.bool_, order="C", copy=True)
-            )
-            self._buffer = valid[:, : self.options.execute_steps]
+            valid_prefix = _valid_action_prefix(full, output.valid_mask)
+            if valid_prefix.shape[1] == 0:
+                raise ValueError("Policy returned zero valid action steps (invalid action at step 0 in valid_mask).")
+            self._valid_prefix = valid_prefix
+            self._buffer = valid_prefix[:, : self.options.execute_steps]
             self._cursor = 0
             self._batch_size = canonical.batch_size
         assert self._buffer is not None

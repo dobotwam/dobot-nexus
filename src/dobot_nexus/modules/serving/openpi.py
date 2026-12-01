@@ -68,7 +68,7 @@ def _parse_openpi_rtc(observation: Mapping[str, Any]) -> RTCGuidanceOptions | No
         return RTCGuidanceOptions(
             mode=str(observation.get("rtc_mode", "auto")),
             prefix_actions=observation["prefix_actions"],
-            inference_delay=int(observation.get("inference_delay", 0)),
+            inference_delay=observation.get("inference_delay", 0),
             execution_horizon=observation.get("execution_horizon"),
         )
     return None

@@ -175,8 +175,7 @@ def create_app(
                     seed=raw_options.get("seed"), num_steps=num_steps, rtc=raw_rtc
                 )
             )
-            with lock:
-                output = policy.predict_chunk(observation, sampling)
+            output = policy.predict_chunk(observation, sampling)
             return _jsonable(
                 {
                     "actions": output.actions,
