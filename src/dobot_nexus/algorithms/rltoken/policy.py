@@ -95,6 +95,8 @@ class ReplayAdapter(BaseDataAdapter):
 class RLTokenPolicy(BaseVLAModule):
     """Concrete composition of a frozen feature provider and a replaceable small Actor."""
 
+    rtc_modes: tuple[str, ...] = ("off",)
+
     _source_allowed_assets = None
     _source_mode_ceilings = None
     _source_extra_mode_ceilings = None
@@ -204,6 +206,12 @@ class RLTokenPolicy(BaseVLAModule):
     def policy_spec(self):
         return self._policy_spec
 
+    def validate_session_options(self, options):
+        if options.execute_steps != self.head_config.chunk_size:
+            raise ValueError("RLToken fixed chunk requires execute_steps == chunk_size.")
+        if options.rtc is not None and (options.rtc.enabled or options.rtc.async_execution):
+            raise ValueError("RLToken fixed chunk does not support RTC sessions.")
+
     def train(self, mode=True):
         super().train(mode)
         if hasattr(self, "provider"):
@@ -244,6 +252,8 @@ class RLTokenPolicy(BaseVLAModule):
     def predict_action_chunk(self, observation, options):
         if self.mode != "infer":
             raise RuntimeError("Learner policy does not load the frozen VLA.")
+        if options.rtc is not None and options.rtc.mode != "off":
+            raise ValueError("RLToken fixed chunk does not support RTC.")
         phase, enabled, record = self.policy_switch.select(observation)
         base_seed = (
             options.seed if options.seed is not None else (0 if options.deterministic else None)
@@ -251,7 +261,9 @@ class RLTokenPolicy(BaseVLAModule):
         reference_steps = options.num_steps
         if reference_steps is None:
             algorithm = self.config.get("algorithm", {})
-            reference_steps = algorithm.get("reference_num_steps") if isinstance(algorithm, dict) else None
+            reference_steps = (
+                algorithm.get("reference_num_steps") if isinstance(algorithm, dict) else None
+            )
             if reference_steps is None and self.head_config.residual is not None:
                 reference_steps = 10
         reference_options = replace(options, seed=sampling_seed(base_seed, "reference"),

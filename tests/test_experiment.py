@@ -63,12 +63,28 @@ class ExperimentTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "disk full"):
                 Experiment.from_config(self.config(root), runtime=worker)
 
+    def test_fallback_config_writer_respects_experiment_lock(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = self.config(root)
+            with Experiment.from_config(config) as experiment:
+                path = experiment.run_dir / "config_resolved.yaml"
+                original = path.read_bytes()
+                config.exp.name = "replacement"
+                with self.assertRaisesRegex(
+                    RuntimeError, r"^Another experiment writer holds the lock\.$"
+                ):
+                    save_run_config(config, experiment.run_dir)
+                self.assertEqual(path.read_bytes(), original)
+            save_run_config(config, experiment.run_dir)
+            self.assertIn("replacement", path.read_text())
+
     def test_failed_config_refresh_keeps_previous_file_and_reports_error_on_each_rank(self):
         with tempfile.TemporaryDirectory() as root:
             config = self.config(root)
             experiment = Experiment.from_config(config)
             path = experiment.run_dir / "config_resolved.yaml"
             original = path.read_bytes()
+            experiment.close()
             shared = []
             main = SimpleNamespace(is_main_process=True,
                                    broadcast_object=lambda value: (shared.append(value), value)[1])

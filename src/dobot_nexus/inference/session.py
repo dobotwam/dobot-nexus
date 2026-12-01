@@ -62,6 +62,9 @@ class SessionOptions:
 
 class _SessionState:
     def __init__(self, policy, options: SessionOptions, rtc: InferRTCConfig | None) -> None:
+        validate = getattr(policy, "validate_session_options", None)
+        if validate is not None:
+            validate(options)
         if options.execute_steps <= 0:
             raise ValueError("SessionOptions.execute_steps must be positive.")
         if options.execute_steps > policy.spec.action_horizon:
@@ -191,6 +194,8 @@ class AsyncPolicySession(_SessionState):
     """Real-Time Chunking (RTC) asynchronous session with background overlapped chunking."""
 
     def __init__(self, policy, options: SessionOptions) -> None:
+        if not getattr(policy, "supports_rtc", True):
+            raise ValueError("Policy does not support RTC async execution.")
         self.rtc_config = options.rtc or InferRTCConfig(enabled=True, async_execution=True)
         super().__init__(policy, options, self.rtc_config)
         self._queue = ActionChunkQueue()
@@ -367,7 +372,9 @@ class AsyncPolicySession(_SessionState):
                 if self._pending is not None:
                     self._harvest_if_ready(wait=True)
                 if self._queue.empty:
-                    is_fallback = self._chunk_counter > 0
+                    is_fallback = (
+                        self._chunk_counter > 0 and int(self.policy.spec.action_horizon) > 1
+                    )
                     output, elapsed = self._run_prediction(
                         canonical,
                         SamplingOptions(
@@ -388,6 +395,7 @@ class AsyncPolicySession(_SessionState):
             # current tick's action so step 0 of the prefetched chunk aligns with `canonical`.
             if (
                 self._pending is None
+                and int(self.policy.spec.action_horizon) > 1
                 and (self._queue.remaining_steps - 1) <= self._prefetch_remaining_threshold()
             ):
                 self._submit_prefetch(canonical)

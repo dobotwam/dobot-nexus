@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import tempfile
@@ -440,9 +441,17 @@ from dobot_nexus.models.groot.torch_core.groot_n1d7 import Gr00tN1d7Core
             self.assertEqual(action.shape, (1, 2))
             self.assertTrue(np.isfinite(action).all())
 
+            transfer = clone_config(self.cfg)
+            transfer.data.norm_stats_path = str(artifact / manifest["files"]["norm_stats"])
+            transfer.model.checkpoint = str(artifact / "deployment")
+            reloaded = GrootModel.from_config(transfer, mode="train")
+            torch.testing.assert_close(
+                reloaded.core_model.state_dict(), policy.model.core_model.state_dict()
+            )
+
         overrides = [f"model.checkpoint={artifact}"]
         stock = load_config("groot", overrides, expected_task="train")
-        resumed = clone_config(stock)
+        resumed = copy.deepcopy(stock)
         resumed.train.resume_from = str(artifact)
         resolved = GrootConfig.from_config(resumed, mode="train")
         self.assertEqual(resolved.action_horizon, 2)

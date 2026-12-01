@@ -33,6 +33,55 @@ def _to_float(value: Any) -> float:
     return float(value)
 
 
+def _validated_backward_loss(output, previous_presence, ref_tok, runtime):
+    aux = output.aux
+    aux = aux if isinstance(aux, dict) else {}
+    present = "loss_valid_tokens" in aux or "loss_total_tokens" in aux
+    invalid = previous_presence is not None and previous_presence != present
+    valid = None
+    if present:
+        try:
+            counts = [torch.as_tensor(aux[key]).detach() for key in (
+                "loss_valid_tokens", "loss_total_tokens"
+            )]
+            if all(count.numel() == 1 for count in counts):
+                valid, total = (float(count.item()) for count in counts)
+                invalid |= not (math.isfinite(total) and 0 <= valid <= total)
+            else:
+                invalid = True
+        except (KeyError, TypeError, ValueError, RuntimeError, OverflowError):
+            invalid = True
+
+    loss = output.loss
+    if valid is not None and not invalid:
+        loss = loss.float() * (valid / ref_tok)
+    distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
+    if distributed:
+        detached = loss.detach()
+        if hasattr(detached, "full_tensor"):
+            detached = detached.full_tensor()
+        flags = torch.tensor([not present, present, invalid, 0], dtype=torch.int32,
+                             device=runtime.device)
+        flags[3] = ~torch.isfinite(detached).all()
+        torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
+        absent, present, invalid, nonfinite = flags.tolist()
+        invalid = invalid or (absent and present)
+    if invalid:
+        raise ValueError(
+            "loss_valid_tokens and loss_total_tokens must be finite scalars with "
+            "0 <= valid <= total, provided together on every micro-step and rank, "
+            "or omitted everywhere."
+        )
+    if distributed:
+        if nonfinite:
+            raise FloatingPointError(
+                "Non-finite training loss; training stopped before optimizer update."
+            )
+    else:
+        runtime.require_finite(loss, label="training loss")
+    return loss, valid
+
+
 def _loader_length(data_loader) -> int | None:
     try:
         return len(data_loader)
@@ -262,6 +311,7 @@ class BCTrainer:
         accum_weighted_loss = 0.0
         accum_valid_tokens = 0.0
         accum_ref_tokens = 0.0
+        previous_presence = None
 
         unwrapped = self.runtime.unwrap_model(model)
         horizon = max(int(getattr(getattr(unwrapped, "policy_spec", None), "action_horizon", 1)), 1)
@@ -285,46 +335,41 @@ class BCTrainer:
                     output = model(batch)
                 if not isinstance(output, TrainOutput):
                     raise TypeError(f"training_step must return TrainOutput, got {type(output)!r}.")
-                valid_tok = (
-                    output.aux.get("loss_valid_tokens") if isinstance(output.aux, dict) else None
+                backward_loss, v_cnt = _validated_backward_loss(
+                    output, previous_presence, ref_tok, self.runtime
                 )
-                total_tok = (
-                    output.aux.get("loss_total_tokens") if isinstance(output.aux, dict) else None
-                )
-                if valid_tok is not None and total_tok is not None:
-                    v_cnt = float(valid_tok.detach().float().item())
-                    backward_loss = output.loss.float() * (v_cnt / ref_tok)
-                    self.runtime.require_finite(backward_loss, label="training loss")
-                    self.runtime.backward(backward_loss)
+                previous_presence = v_cnt is not None
+                self.runtime.backward(backward_loss)
+                if v_cnt is not None:
                     accum_weighted_loss += float(output.loss.detach().float().item()) * v_cnt
                     accum_valid_tokens += v_cnt
                     accum_ref_tokens += ref_tok
-                else:
-                    self.runtime.require_finite(output.loss, label="training loss")
-                    self.runtime.backward(output.loss)
 
                 if not self.runtime.sync_gradients:
                     continue
-                if accum_ref_tokens > 0.0:
-                    stats_vec = torch.tensor(
-                        [accum_weighted_loss, accum_valid_tokens, accum_ref_tokens],
-                        device=self.runtime.device,
-                        dtype=torch.float64,
-                    )
-                    if torch.distributed.is_available() and torch.distributed.is_initialized():
-                        torch.distributed.all_reduce(stats_vec, op=torch.distributed.ReduceOp.SUM)
-                    global_loss_sum = float(stats_vec[0].item())
-                    global_valid_tok = float(stats_vec[1].item())
-                    global_ref_tok = float(stats_vec[2].item())
-                    accum_weighted_loss = 0.0
-                    accum_valid_tokens = 0.0
-                    accum_ref_tokens = 0.0
-                    if global_valid_tok > 0.0:
-                        grad_scale = global_ref_tok / global_valid_tok
-                        for param in model.parameters():
-                            if param.grad is not None:
-                                param.grad.mul_(grad_scale)
-                        effective_masked_loss = global_loss_sum / global_valid_tok
+                stats = [
+                    accum_weighted_loss, accum_valid_tokens, accum_ref_tokens,
+                ]
+                if (
+                    previous_presence
+                    and torch.distributed.is_available()
+                    and torch.distributed.is_initialized()
+                ):
+                    stats_vec = torch.tensor(stats, device=self.runtime.device, dtype=torch.float64)
+                    torch.distributed.all_reduce(stats_vec, op=torch.distributed.ReduceOp.SUM)
+                    stats = stats_vec.tolist()
+                loss_sum, valid_tokens, ref_tokens = stats
+                accum_weighted_loss = accum_valid_tokens = accum_ref_tokens = 0.0
+                had_token_counts = bool(previous_presence)
+                previous_presence = None
+                if had_token_counts and valid_tokens <= 0.0:
+                    raise ValueError("Accumulation window contained zero valid training tokens.")
+                if valid_tokens > 0.0:
+                    grad_scale = ref_tokens / valid_tokens
+                    for param in model.parameters():
+                        if param.grad is not None:
+                            param.grad.mul_(grad_scale)
+                    effective_masked_loss = loss_sum / valid_tokens
                 grad_norm = self.runtime.clip_grad_norm_(model.parameters(), grad_clip)
                 self.runtime.require_finite(grad_norm, label="gradient norm")
                 optimizer.step()

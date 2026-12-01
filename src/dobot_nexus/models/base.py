@@ -99,6 +99,7 @@ class BaseVLAModule(nn.Module, ABC):
         When non-empty, ``rtc_modes[0]`` selects the model's preferred mode for
         ``RTCGuidanceOptions(mode='auto')``. Models returning ``()`` automatically
         receive universal chunk-space soft blending from ``InferencePolicy``.
+        Return ``("off",)`` to disable RTC.
         """
         return ()
 

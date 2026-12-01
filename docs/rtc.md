@@ -10,8 +10,8 @@ Dobot Nexus 在公共契约层（`core/contracts.py`）、共享计算模块（`
 | --- | --- | --- | --- | --- |
 | **`prefix`（训练期 RTC / TTAC）** | 是（开启 `model.rtc.enabled: true`） | 流匹配 VLA（`Pi05Model`、`Pi05ReCapModel`、`Pi05MemoryModel`、`Pi0Model`） | 训练期按延迟分布采样 $d$，前缀 $[0, d)$ 输入干净动作并置流时间步 $t=0$，损失仅计算后缀 $[d, H)$；推理期直接注入已承诺前缀动作，零反向传播开销 | 支持 `torch.inference_mode()`、`torch.compile` 与 Pi0.5 **全采样器 CUDA Graph** |
 | **`guided`（推理期 $\Pi\text{GDM}$ 引导）** | **否（零样本兼容已有权重）** | 任意流匹配 VLA Checkpoint | 在每步去噪中通过单步干净动作估计 $\hat{x}_0 = x_t - t v_t$ 与软掩码 $W_i$ 计算对 $x_t$ 的伪逆 VJP 修正项，仅约束有效动作维度 `[:action_dim]` | 前缀视觉/语言 KV Cache 仅计算一次，后缀逐步 VJP |
-| **`blend`（通用动作块软融合）** | **否** | **任意 `BaseVLAModule`**（含非流匹配/黑盒策略） | 在公共解码动作空间 `[B, H, A]` 按 `exp` / `linear` / `ones` / `zeros` 权重平滑融合旧块剩余前缀与新预测动作块 | 完全兼容模型任意推理后端 |
-| **`auto`（默认自动路由）** | 自动识别 | **全体 VLA 策略** | 若加载的 Artifact 由训练期 RTC 产出则自动选用 `prefix`；否则若模型支持流引导则选用 `guided`；其他通用 `BaseVLAModule` 自动回退 `blend` | 自动匹配最优路径 |
+| **`blend`（通用动作块软融合）** | **否** | **允许 RTC 的 `BaseVLAModule`**（含非流匹配/黑盒策略） | 在公共解码动作空间 `[B, H, A]` 按 `exp` / `linear` / `ones` / `zeros` 权重平滑融合旧块剩余前缀与新预测动作块 | 完全兼容模型任意推理后端 |
+| **`auto`（默认自动路由）** | 自动识别 | **允许 RTC 的 VLA 策略** | 若加载的 Artifact 由训练期 RTC 产出则自动选用 `prefix`；否则若模型支持流引导则选用 `guided`；其他通用 `BaseVLAModule` 自动回退 `blend` | 自动匹配最优路径 |
 
 ### 动作变换边界一致性
 公共契约 `RTCGuidanceOptions.prefix_actions` 始终采用解码后的机器人动作空间 `float32[B, L, A]`。当策略配置了 `delta` 动作变换（相对当前状态增量）与 `zscore` / `quantile` 归一化时，模型的 `DataAdapter` 会基于**当前最新观测的 `state`** 将上一块未执行完的目标轨迹重新编码至当前模型内部坐标系，避免跨块状态漂移导致的偏差。
@@ -123,3 +123,4 @@ with policy.create_session() as session:
 任何实现 `BaseVLAModule` 的新模型：
 1. **零代码默认支持**：无需修改模型即可直接通过 `InferencePolicy`、`PolicySession` 与 `AsyncPolicySession` 获得后台异步重叠推理与 `mode="blend"` 公共空间软掩码平滑切换。
 2. **原生流匹配/前缀接入**：模型只需覆盖 `rtc_modes` 属性（例如返回 `("prefix", "guided", "blend")`），并在 `training_step` 与 `predict_action_chunk` 中调用 `dobot_nexus.modules.rtc` 提供的模型无关函数（`sample_inference_delays`、`masked_rtc_loss`、`guided_denoise_step`），无需跨模型导入任何算子。
+3. **固定动作块策略**声明 `rtc_modes = ("off",)`。部署的 `RLTokenPolicy` 使用同步会话，要求 `execute_steps == chunk_size`，并在动作块边界读取 `rlt_switch_flags`。

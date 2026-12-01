@@ -11,6 +11,17 @@ from tempfile import NamedTemporaryFile
 from dobot_nexus.core.config import Config, save_config
 
 
+class _ExperimentLocked(RuntimeError):
+    pass
+
+
+def _acquire_writer_lock(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        raise _ExperimentLocked("Another experiment writer holds the lock.") from exc
+
+
 def _write_run_config(config, run_dir):
     (run_dir / "logs").mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=run_dir, prefix=".config_resolved.", delete=False) as tmp:
@@ -28,15 +39,20 @@ def save_run_config(config: Config, run_dir: Path, *, runtime=None, write_config
     if runtime is None or runtime.is_main_process:
         try:
             if write_config is None:
-                _write_run_config(config, run_dir)
+                run_dir.mkdir(parents=True, exist_ok=True)
+                with (run_dir / ".experiment.lock").open("a+b") as lock:
+                    _acquire_writer_lock(lock.fileno())
+                    _write_run_config(config, run_dir)
             else:
                 write_config(config)
+        except _ExperimentLocked as exc:
+            error = str(exc)
         except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
+            error = f"Cannot save resolved config in {run_dir}: {type(exc).__name__}: {exc}"
     if runtime is not None:
         error = runtime.broadcast_object(error)
     if error is not None:
-        raise RuntimeError(f"Cannot save resolved config in {run_dir}: {error}")
+        raise RuntimeError(error)
 
 
 @dataclass
@@ -112,10 +128,7 @@ class Experiment:
                 run_dir.mkdir(parents=True, exist_ok=True)
                 fd = os.open(run_dir / ".experiment.lock", os.O_CREAT | os.O_RDWR, 0o644)
                 experiment._lock_fd = fd
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as exc:
-                    raise RuntimeError("Another experiment writer holds the lock.") from exc
+                _acquire_writer_lock(fd)
                 experiment._writer_pid = os.getpid()
                 overwrite = exp_cfg.get("overwrite", False)
                 if not isinstance(overwrite, bool):

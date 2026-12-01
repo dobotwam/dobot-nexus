@@ -13,7 +13,8 @@ from dobot_nexus.algorithms.rltoken.identity import content_digest
 from dobot_nexus.algorithms.rltoken.policy import RLTokenPolicy
 from dobot_nexus.core.config import _wrap
 from dobot_nexus.core.contracts import RTCGuidanceOptions, SamplingOptions
-from dobot_nexus.inference.policy import InferencePolicy
+from dobot_nexus.inference import AsyncPolicySession, InferencePolicy, SessionOptions
+from dobot_nexus.modules.serving.openpi import build_openpi_metadata
 
 from .fakes import TinyFeatureModel, observation
 
@@ -191,23 +192,38 @@ class PolicyTest(unittest.TestCase):
             with self.assertRaisesRegex(FileNotFoundError, "feature manifest"):
                 InferencePolicy(inference)
 
-    def test_rtc_blends_decoded_actions_and_rejects_native_modes(self):
-        policy = InferencePolicy(self.make_config())
+    def test_deployed_policy_disables_rtc_and_requires_full_chunks(self):
+        config = self.make_config()
+        policy = InferencePolicy(config)
+        self.assertFalse(policy.supports_rtc)
+        self.assertEqual(policy.rtc_modes, ("off",))
+        cameras = {name: name for name in policy.spec.camera_names}
+        self.assertFalse(build_openpi_metadata(policy, camera_mapping=cameras)["supports_rtc"])
         obs = observation()
-        plain = policy.predict_chunk(obs, SamplingOptions(seed=4))
-        prefix = np.full((1, 1, 2), 0.25, dtype=np.float32)
+        prefix = np.full((1, 1, 2), 99.0, dtype=np.float32)
         for mode in ("blend", "auto", "prefix", "guided"):
-            with self.subTest(mode=mode):
-                rtc = RTCGuidanceOptions(mode=mode, prefix_actions=prefix, inference_delay=1)
-                options = SamplingOptions(seed=4, rtc=rtc)
-                if mode in ("prefix", "guided"):
-                    with self.assertRaisesRegex(ValueError, "does not support native RTC"):
-                        policy.predict_chunk(obs, options)
-                else:
-                    result = policy.predict_chunk(obs, options)
-                    np.testing.assert_array_equal(result.actions[:, :1], prefix)
-                    np.testing.assert_array_equal(result.actions[:, 1:], plain.actions[:, 1:])
-                    self.assertEqual(result.aux["rtc"]["mode"], "blend")
+            for actions in (prefix, None):
+                with self.subTest(mode=mode, prefix=actions is not None):
+                    rtc = RTCGuidanceOptions(mode=mode, prefix_actions=actions)
+                    with self.assertRaisesRegex(ValueError, "does not support RTC"):
+                        policy.predict_chunk(obs, SamplingOptions(rtc=rtc))
+        with self.assertRaisesRegex(ValueError, "execute_steps == chunk_size"):
+            policy.create_session(SessionOptions(1))
+        for rtc in (
+            {"mode": "auto"},
+            {"mode": "blend"},
+            {"enabled": True},
+            {"async_execution": True},
+            {"enabled": True, "async_execution": True},
+        ):
+            with self.subTest(rtc=rtc), self.assertRaisesRegex(ValueError, "does not support RTC"):
+                policy.create_session(SessionOptions(2, rtc=rtc))
+        with self.assertRaisesRegex(ValueError, "does not support RTC"):
+            AsyncPolicySession(policy, SessionOptions(2))
+        self.assertEqual(policy.create_session().act(obs).shape, (1, 2))
+        config.inference = {"rtc": {"mode": "blend"}}
+        with self.assertRaisesRegex(ValueError, "does not support RTC"):
+            InferencePolicy(config)
 
     def test_learner_does_not_construct_provider_or_offline_loader(self):
         policy = RLTokenPolicy(self.make_config(), mode="train")

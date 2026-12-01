@@ -13,7 +13,9 @@ import torch
 from ..configuration_groot import _bool, _checkpoint_directory
 
 _WRAPPERS = ("module.", "_fsdp_wrapped_module.", "_orig_mod.", "core_model.")
-_DEPLOYMENT_WEIGHTS = ("deployment/pytorch/full_weights.pt", "full_weights.pt")
+_DEPLOYMENT_WEIGHTS = (
+    "deployment/pytorch/full_weights.pt", "pytorch/full_weights.pt", "full_weights.pt",
+)
 _LAYER = re.compile(r"backbone\.model\.(?:model\.)?language_model\.layers\.(\d+)\.")
 
 

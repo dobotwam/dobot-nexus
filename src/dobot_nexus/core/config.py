@@ -72,6 +72,14 @@ class Config(dict):
     def copy(self):
         return self | {}
 
+    def __deepcopy__(self, memo):
+        result = type(self)()
+        memo[id(self)] = result
+        for key, value in self.items():
+            result[copy.deepcopy(key, memo)] = copy.deepcopy(value, memo)
+        result._template_keys.update(self._template_keys)
+        return result
+
     def setdefault(self, key, default=None):
         if key not in self:
             self[key] = default

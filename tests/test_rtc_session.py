@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from dataclasses import replace
 from threading import Event
 from unittest.mock import patch
 
@@ -39,7 +40,9 @@ class RampModel(torch.nn.Module):
 
     def predict_action_chunk(self, observation, options):
         self.requests.append(options.rtc)
-        actions = np.arange(6, dtype=np.float32).reshape(1, 6, 1) + 10 * len(self.requests)
+        horizon = self.policy_spec.action_horizon
+        actions = np.arange(horizon, dtype=np.float32).reshape(1, horizon, 1)
+        actions += 10 * len(self.requests)
         if options.rtc is not None:
             delay = options.rtc.inference_delay
             actions[:, :delay] = options.rtc.prefix_actions[:, :delay]
@@ -116,6 +119,17 @@ class RTCSessionTest(unittest.TestCase):
         session = make_policy(mask=np.zeros((1, 6), bool)).create_session()
         with self.assertRaisesRegex(ValueError, "Policy returned zero valid action steps"):
             session.act(observation())
+
+    def test_single_step_async_session_predicts_once_per_tick(self):
+        policy = make_policy(asynchronous=True, execute_steps=1)
+        policy.model.policy_spec = replace(policy.spec, action_horizon=1)
+        policy.rtc_config = replace(policy.rtc_config, execution_horizon=1, inference_delay=0)
+        with policy.create_session() as session:
+            for tick in range(1, 4):
+                self.assertEqual(session.act(observation()).item(), 10 * tick)
+                self.assertFalse(session.stats["pending"])
+            self.assertEqual(session.stats["sync_fallbacks"], 0)
+        self.assertEqual(len(policy.model.requests), 3)
 
     def test_async_merge_skips_ticks_consumed_during_prefetch(self):
         policy = make_policy(asynchronous=True)
@@ -201,33 +215,111 @@ class PartitionModel(DummyVLAModule):
 
 
 class RTCTrainingTest(unittest.TestCase):
+    def config(self, tmp):
+        return _wrap(
+            {
+                "schema_version": 1,
+                "task": "train",
+                "exp": {"name": "rtc", "output_dir": tmp, "seed": 0},
+                "model": {
+                    "target": f"{__name__}:PartitionModel",
+                    "state_dim": 1,
+                    "action_dim": 1,
+                    "action_horizon": 4,
+                },
+                "data": {"batch_size": 3, "drop_last": False},
+                "runtime": {"launcher": "local", "device": "cpu", "precision": "fp32"},
+                "optim": {"name": "adamw", "lr": 0.001, "weight_decay": 0},
+                "scheduler": {"name": "constant"},
+                "train": {
+                    "max_steps": 1,
+                    "grad_accum_steps": 2,
+                    "grad_clip_norm": 100,
+                    "log_every": 1,
+                    "save_every": 10,
+                    "resume_limit": 0,
+                },
+            }
+        )
+
+    def test_mixed_rank_loss_metadata_fails_before_optimizer_step(self):
+        original = PartitionModel.training_step
+        # Exercise each rank's view of the metadata collective.
+        for local, peer in (("valid", "absent"), ("absent", "valid"),
+                            ("malformed", "valid"), ("valid", "malformed")):
+            def training_step(model, batch, local=local):
+                output = original(model, batch)
+                if local == "absent":
+                    return TrainOutput(loss=output.loss)
+                if local == "malformed":
+                    output.aux["loss_valid_tokens"] = torch.tensor([1, 2])
+                return output
+
+            def reduce(flags, op, peer=peer):
+                self.assertEqual(op, torch.distributed.ReduceOp.MAX)
+                peer_flags = [peer == "absent", peer != "absent", peer == "malformed", False]
+                flags.copy_(torch.maximum(flags, flags.new_tensor(peer_flags)))
+
+            with self.subTest(local=local, peer=peer), tempfile.TemporaryDirectory() as tmp:
+                trainer = BCTrainer(self.config(tmp))
+                with (
+                    patch.object(PartitionModel, "training_step", training_step),
+                    patch.object(torch.distributed, "is_initialized", return_value=True),
+                    patch.object(torch.distributed, "all_reduce", side_effect=reduce),
+                    patch.object(trainer.runtime, "backward") as backward,
+                    patch.object(torch.optim.AdamW, "step") as step,
+                    self.assertRaisesRegex(ValueError, "every micro-step and rank"),
+                ):
+                    trainer.run()
+                backward.assert_not_called()
+                step.assert_not_called()
+
+    def test_zero_token_window_preserves_weights(self):
+        original = PartitionModel.training_step
+        weights = []
+
+        def training_step(model, batch):
+            if not weights:
+                weights.extend((p, p.detach().clone()) for p in model.parameters())
+            output = original(model, batch)
+            output.aux["loss_valid_tokens"] = 0
+            return output
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.config(tmp)
+            config.optim.weight_decay = 0.1
+            with (
+                patch.object(PartitionModel, "training_step", training_step),
+                patch.object(torch.optim.AdamW, "step") as step,
+                self.assertRaisesRegex(ValueError, "zero valid training tokens"),
+            ):
+                BCTrainer(config).run()
+            step.assert_not_called()
+            self.assertTrue(weights)
+            for parameter, initial in weights:
+                self.assertTrue(torch.equal(parameter.detach(), initial))
+
+    def test_token_metadata_presence_changes_within_window(self):
+        original = PartitionModel.training_step
+        for first_present in (True, False):
+            presence = iter((first_present, not first_present))
+
+            def training_step(model, batch, presence=presence):
+                output = original(model, batch)
+                return output if next(presence) else TrainOutput(loss=output.loss)
+
+            with self.subTest(first_present=first_present), tempfile.TemporaryDirectory() as tmp:
+                with (
+                    patch.object(PartitionModel, "training_step", training_step),
+                    patch.object(torch.optim.AdamW, "step") as step,
+                    self.assertRaisesRegex(ValueError, "every micro-step and rank"),
+                ):
+                    BCTrainer(self.config(tmp)).run()
+                step.assert_not_called()
+
     def test_accumulated_loss_and_gradient_use_valid_token_counts(self):
         with tempfile.TemporaryDirectory() as tmp:
-            config = _wrap(
-                {
-                    "schema_version": 1,
-                    "task": "train",
-                    "exp": {"name": "rtc", "output_dir": tmp, "seed": 0},
-                    "model": {
-                        "target": "tests.test_rtc_session:PartitionModel",
-                        "state_dim": 1,
-                        "action_dim": 1,
-                        "action_horizon": 4,
-                    },
-                    "data": {"batch_size": 3, "drop_last": False},
-                    "runtime": {"launcher": "local", "device": "cpu", "precision": "fp32"},
-                    "optim": {"name": "adamw", "lr": 0.001, "weight_decay": 0},
-                    "scheduler": {"name": "constant"},
-                    "train": {
-                        "max_steps": 1,
-                        "grad_accum_steps": 2,
-                        "grad_clip_norm": 100,
-                        "log_every": 1,
-                        "save_every": 10,
-                        "resume_limit": 0,
-                    },
-                }
-            )
+            config = self.config(tmp)
             trainer = BCTrainer(config)
             with patch.object(trainer.artifacts, "save", return_value=tmp):
                 metrics = trainer.run().metrics

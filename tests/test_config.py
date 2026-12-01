@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import os
 import tempfile
 import unittest
@@ -118,6 +119,7 @@ class ConfigTest(unittest.TestCase):
         for source in ("groot", template):
             cfg = load_config(source, expected_task="train")
             self.assertTrue(is_template_default(cfg, "data", "transforms", "action", "type"))
+            self.assertTrue(is_template_default(copy.deepcopy(cfg), "model", "action_horizon"))
             clone = clone_config(cfg)
             clone.model |= {"action_horizon": 40}
             self.assertFalse(is_template_default(clone, "model", "action_horizon"))

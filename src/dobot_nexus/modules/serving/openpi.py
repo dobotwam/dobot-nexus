@@ -212,7 +212,7 @@ def build_openpi_metadata(
         **policy_identity(policy),
         "protocol": OPENPI_PROTOCOL_NAME,
         "supports_replay_seed": True,
-        "supports_rtc": True,
+        "supports_rtc": getattr(policy, "supports_rtc", True),
         "policy_spec": policy.spec.to_dict(),
         "input_schema": {
             "state": [policy.spec.state_dim],

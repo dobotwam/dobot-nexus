@@ -195,10 +195,19 @@ class InferencePolicy:
                     weights_only=True,
                 )
                 self.model.load_state_dict(state_dict, strict=True)
+        rtc = self.config.get("inference", {}).get("rtc")
+        if not self.supports_rtc and (rtc is None or isinstance(rtc, dict)):
+            rtc = {"mode": "off", **(rtc or {})}
         self.rtc_config = InferRTCConfig.from_mapping(
-            self.config.get("inference", {}).get("rtc"),
+            rtc,
             action_horizon=self.spec.action_horizon,
         )
+        if not self.supports_rtc and (
+            self.rtc_config.enabled
+            or self.rtc_config.async_execution
+            or self.rtc_config.mode != "off"
+        ):
+            raise ValueError(f"Model {self.spec.model_name!r} does not support RTC.")
         requested_device = str(self.config.get("runtime", {}).get("device", "auto"))
         if requested_device == "auto":
             import torch
@@ -225,10 +234,23 @@ class InferencePolicy:
             return modes
         return ()
 
+    @property
+    def rtc_modes(self) -> tuple[str, ...]:
+        native = self._native_rtc_modes()
+        if native == ("off",):
+            return native
+        return tuple(dict.fromkeys(("off", "blend", *native)))
+
+    @property
+    def supports_rtc(self) -> bool:
+        return any(mode != "off" for mode in self.rtc_modes)
+
     def resolve_rtc_mode(self, requested_mode: str = "auto") -> str:
         mode = str(requested_mode).lower()
         if mode == "off":
             return "off"
+        if not self.supports_rtc:
+            raise ValueError(f"Model {self.spec.model_name!r} does not support RTC mode={mode!r}.")
         native = self._native_rtc_modes()
         if mode == "auto":
             return native[0] if native else "blend"
@@ -266,6 +288,8 @@ class InferencePolicy:
         *,
         batch_size: int,
     ) -> tuple[RTCGuidanceOptions | None, str]:
+        if explicit_rtc is not None and not self.supports_rtc:
+            self.resolve_rtc_mode(explicit_rtc.mode)
         if explicit_rtc is None or not explicit_rtc.active:
             return None, "off"
         prefix = explicit_rtc.prefix_actions
@@ -385,6 +409,16 @@ class InferencePolicy:
                 rtc=self.rtc_config if self.rtc_config.enabled else None,
             )
         return options
+
+    def validate_session_options(self, options: SessionOptions) -> None:
+        rtc = options.rtc
+        if not self.supports_rtc and rtc is not None and (
+            rtc.enabled or rtc.async_execution or rtc.mode != "off"
+        ):
+            raise ValueError("Policy does not support RTC sessions.")
+        validate = getattr(self.model, "validate_session_options", None)
+        if validate is not None:
+            validate(options)
 
     def create_session(self, options=None):
         from dobot_nexus.inference.session import AsyncPolicySession, PolicySession
