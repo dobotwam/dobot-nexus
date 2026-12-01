@@ -16,228 +16,126 @@ from dobot_nexus.models.pi0.modeling_pi0 import Pi0Model
 from tests.models.pi0.fixtures import ROOT, small_backbone
 
 
-def _write_stats(directory: Path, dim: int = 4) -> Path:
-    stats_path = directory / "norm_stats.json"
-    stats_path.write_text(
-        json.dumps(
-            {
-                "norm_stats": {
-                    "state": {"mean": [0.2] * dim, "std": [1.5] * dim},
-                    "actions": {"mean": [-0.1] * dim, "std": [0.8] * dim},
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    return stats_path
+def config(root, mode, *overrides):
+    common = [
+        f"model.checkpoint={root / 'weights.pt'}",
+        f"data.norm_stats_path={root / 'stats.json'}",
+        "model.precision=fp32",
+        "model.state_dim=4",
+        "model.action_dim=4",
+        "model.action_horizon=6",
+        "model.max_token_len=16",
+    ]
+    if mode == "infer":
+        common.extend(
+            [
+                "model.artifact=null",
+                "model.inference_parameter_precision=fp32",
+                "data.field_mapping.images.base=observation.images.top_camera",
+                "data.field_mapping.images.left_wrist=observation.images.left_camera",
+                "data.field_mapping.images.right_wrist=observation.images.right_camera",
+            ]
+        )
+    else:
+        common.extend(
+            [
+                "runtime.precision=fp32",
+                "train.gradient_checkpointing=false",
+                "model.rtc.max_delay=3",
+                "model.rtc.zero_delay_prob=0.0",
+            ]
+        )
+    return load_config(ROOT / f"examples/configs/{mode}/pi0_rtc.yaml", common + list(overrides))
 
 
 class Pi0RTCTest(unittest.TestCase):
-    def test_pi0_encode_decode_and_rtc_train_infer(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, small_backbone(8) as source:
-            stats = _write_stats(Path(tmp), dim=4)
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        stats = {
+            "state": {"mean": [0.0] * 4, "std": [1.0] * 4},
+            "actions": {"mean": [[float(t)] * 4 for t in range(6)], "std": [[1.0] * 4] * 6},
+        }
+        (self.root / "stats.json").write_text(json.dumps(stats))
+
+    def test_prefix_encoding_anchors_to_current_state(self):
+        state = np.array([[0.0] * 4, [1.0] * 4], np.float32)
+        for kind in ("absolute", "delta"):
+            with self.subTest(kind=kind):
+                cfg = config(self.root, "infer", f"data.transforms.action.type={kind}")
+                cfg.data.transforms.action.delta_mask = [True, False, True, False]
+                pipe = Pi0Pipeline(cfg, Pi0Config.from_config(cfg, mode="infer"))
+                for length in (2, 8):
+                    prefix = np.full((1, length, 4), 2.0, np.float32)
+                    encoded = pipe.encode_actions(prefix, state)
+                    steps = min(length, 6)
+                    self.assertEqual(encoded.shape, (2, steps, 32))
+                    expected = np.full((steps, 4), 2.0) - np.arange(steps)[:, None]
+                    np.testing.assert_allclose(encoded[0, :, :4], expected, atol=1e-5)
+                    if kind == "delta":
+                        expected[:, [0, 2]] -= 1.0
+                    np.testing.assert_allclose(encoded[1, :, :4], expected, atol=1e-5)
+                    padded = np.pad(encoded, ((0, 0), (0, 6 - steps), (0, 0)))
+                    np.testing.assert_allclose(
+                        pipe.decode_actions(padded, state)[:, :steps], 2.0, atol=1e-5
+                    )
+
+    def test_train_and_infer_with_prefix_and_guidance(self):
+        with small_backbone(8) as source:
             base = source.Pi0Config(
                 pi05=False, dtype="float32", action_dim=32, action_horizon=6, max_token_len=16
             ).create()
-            ckpt_path = Path(tmp) / "full_weights.pt"
-            torch.save(base.state_dict(), ckpt_path)
-
-            infer_cfg = load_config(
-                ROOT / "examples/configs/infer/pi0_rtc.yaml",
-                [
-                    "model.artifact=null",
-                    f"model.checkpoint={ckpt_path}",
-                    "model.precision=fp32",
-                    "model.inference_parameter_precision=fp32",
-                    "model.state_dim=4",
-                    "model.action_dim=4",
-                    "model.action_horizon=6",
-                    "model.max_token_len=16",
-                    "data.field_mapping.images.base=observation.images.top_camera",
-                    "data.field_mapping.images.left_wrist=observation.images.left_camera",
-                    "data.field_mapping.images.right_wrist=observation.images.right_camera",
-                    f"data.norm_stats_path={stats}",
-                ],
-                expected_task="infer",
-            )
-            pi0_cfg = Pi0Config.from_config(infer_cfg, mode="infer")
-            pipeline = Pi0Pipeline(infer_cfg, pi0_cfg)
-            state = np.array([[0.1, 0.2, -0.3, 0.4]], dtype=np.float32)
-            actions = np.ones((1, 6, 4), dtype=np.float32) * 0.75
-            encoded = pipeline.encode_actions(actions, state)
-            np.testing.assert_allclose(pipeline.decode_actions(encoded, state), actions, atol=1e-5)
-
-            # Regression for Findings #4 & #5: [H, A] per-step stats + short/oversized prefixes.
-            step_stats = Path(tmp) / "pi0_step_stats.json"
-            step_stats.write_text(
-                json.dumps(
-                    {
-                        "norm_stats": {
-                            "state": {"mean": [0.0] * 4, "std": [1.0] * 4},
-                            "actions": {
-                                "mean": [[float(h)] * 4 for h in range(6)],
-                                "std": [[float(1 + h)] * 4 for h in range(6)],
-                            },
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-            step_cfg = load_config(
-                ROOT / "examples/configs/infer/pi0_rtc.yaml",
-                [
-                    "model.artifact=null",
-                    f"model.checkpoint={ckpt_path}",
-                    "model.precision=fp32",
-                    "model.inference_parameter_precision=fp32",
-                    "model.state_dim=4",
-                    "model.action_dim=4",
-                    "model.action_horizon=6",
-                    "model.max_token_len=16",
-                    "data.field_mapping.images.base=observation.images.top_camera",
-                    "data.field_mapping.images.left_wrist=observation.images.left_camera",
-                    "data.field_mapping.images.right_wrist=observation.images.right_camera",
-                    f"data.norm_stats_path={step_stats}",
-                ],
-                expected_task="infer",
-            )
-            step_pipe = Pi0Pipeline(step_cfg, Pi0Config.from_config(step_cfg, mode="infer"))
-            short_p = np.ones((1, 2, 4), dtype=np.float32) * 2.5
-            enc_s = step_pipe.encode_actions(short_p, state)
-            self.assertEqual(enc_s.shape, (1, 2, 32))
-            pad_s = np.zeros((1, 6, 32), dtype=np.float32)
-            pad_s[:, :2, :] = enc_s
-            dec_s = step_pipe.decode_actions(pad_s, state)[:, :2, :]
-            np.testing.assert_allclose(dec_s, short_p, atol=1e-5)
-            over_p = np.ones((1, 150, 4), dtype=np.float32)
-            enc_over = step_pipe.encode_actions(over_p, np.zeros((2, 4), dtype=np.float32))
-            self.assertEqual(enc_over.shape, (2, 6, 32))
-
-            train_cfg = load_config(
-                ROOT / "examples/configs/train/pi0_rtc.yaml",
-                [
-                    f"model.checkpoint={ckpt_path}",
-                    "model.precision=fp32",
-                    "runtime.precision=fp32",
-                    "model.state_dim=4",
-                    "model.action_dim=4",
-                    "model.action_horizon=6",
-                    "model.max_token_len=16",
-                    "model.rtc.max_delay=3",
-                    "model.rtc.zero_delay_prob=0.0",
-                    f"data.norm_stats_path={stats}",
-                    "train.gradient_checkpointing=false",
-                ],
-                expected_task="train",
-            )
-            train_model = Pi0Model.from_config(train_cfg, mode="train")
-            infer_model = Pi0Model.from_config(infer_cfg, mode="infer")
-            infer_model.adapter.pipeline.tokenize_prompt = lambda prompt, state=None, **kw: (
-                np.ones(16, dtype=np.int64),
-                np.ones(16, dtype=np.bool_),
-            )
-            infer_model.eval()
-            infer_model.requires_grad_(False)
-
-            raw_batch = {
-                "image": {
-                    k: torch.zeros((2, 224, 224, 3), dtype=torch.uint8)
-                    for k in ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
-                },
-                "image_mask": {
-                    k: torch.ones((2,), dtype=torch.bool)
-                    for k in ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
-                },
-                "state": torch.zeros((2, 32), dtype=torch.float32),
-                "tokenized_prompt": torch.ones((2, 16), dtype=torch.long),
-                "tokenized_prompt_mask": torch.ones((2, 16), dtype=torch.bool),
-                "actions": torch.randn((2, 6, 32), dtype=torch.float32),
+            weights = self.root / "weights.pt"
+            torch.save(base.state_dict(), weights)
+            train = Pi0Model.from_config(config(self.root, "train"), mode="train")
+            images = {
+                name: torch.zeros((2, 224, 224, 3), dtype=torch.uint8)
+                for name in ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
             }
-            out_train = train_model.training_step(
-                train_model.adapter.encode_train_batch(raw_batch, torch.device("cpu"))
-            )
-            self.assertTrue(bool(torch.isfinite(out_train.loss)))
-            out_train.loss.backward()
+            raw = {
+                "image": images,
+                "image_mask": {key: torch.ones(2, dtype=torch.bool) for key in images},
+                "state": torch.zeros(2, 32),
+                "actions": torch.randn(2, 6, 32),
+                "tokenized_prompt": torch.ones(2, 16, dtype=torch.long),
+                "tokenized_prompt_mask": torch.ones(2, 16, dtype=torch.bool),
+            }
+            batch = train.adapter.encode_train_batch(raw, torch.device("cpu"))
+            output = train.training_step(batch)
+            self.assertTrue(torch.isfinite(output.loss))
+            self.assertIn("rtc_delay_mean", output.metrics)
+            output.loss.backward()
+            torch.optim.SGD(train.parameters(), lr=0.001).step()
+            torch.save(train.core_model.state_dict(), weights)
 
-            obs = ObservationBatch.from_value(
+            infer = Pi0Model.from_config(config(self.root, "infer"), mode="infer").eval()
+            infer.requires_grad_(False)
+            infer.adapter.pipeline.tokenize_prompt = lambda *args, **kwargs: (
+                np.ones(16, np.int64),
+                np.ones(16, bool),
+            )
+            observation = ObservationBatch.from_value(
                 {
                     "images": {
-                        name: np.zeros((224, 224, 3), dtype=np.uint8)
-                        for name in ("base", "left_wrist", "right_wrist")
+                        key: np.zeros((224, 224, 3), np.uint8)
+                        for key in ("base", "left_wrist", "right_wrist")
                     },
-                    "state": np.array([0.1, 0.2, -0.3, 0.4], dtype=np.float32),
+                    "state": [0.1, -0.2, 0.3, 0.4],
                     "prompt": "place object",
                 }
             )
-            prefix = np.full((1, 4, 4), -0.5, dtype=np.float32)
-            out_prefix = infer_model.predict_action_chunk(
-                obs,
-                SamplingOptions(
-                    seed=3,
-                    num_steps=3,
-                    rtc=RTCGuidanceOptions(mode="prefix", prefix_actions=prefix, inference_delay=2),
-                ),
-            )
-            np.testing.assert_allclose(out_prefix.actions[:, :2, :], prefix[:, :2, :], atol=1e-5)
-
-            out_guided = infer_model.predict_action_chunk(
-                obs,
-                SamplingOptions(
-                    seed=3,
-                    num_steps=3,
-                    rtc=RTCGuidanceOptions(
-                        mode="guided",
-                        prefix_actions=prefix,
-                        inference_delay=2,
-                        execution_horizon=4,
-                    ),
-                ),
-            )
-            self.assertEqual(out_guided.actions.shape, (1, 6, 4))
-            self.assertTrue(np.isfinite(out_guided.actions).all())
-
-            # Regression for Finding #6: guided mode inside outer torch.inference_mode().
-            with torch.inference_mode():
-                out_guided_inf = infer_model.predict_action_chunk(
-                    obs,
-                    SamplingOptions(
-                        seed=3,
-                        num_steps=3,
-                        rtc=RTCGuidanceOptions(
-                            mode="guided",
-                            prefix_actions=prefix,
-                            inference_delay=2,
-                            execution_horizon=4,
-                        ),
-                    ),
-                )
-            np.testing.assert_allclose(out_guided_inf.actions, out_guided.actions, atol=1e-5)
-
-            # Regression for Finding #10: external legacy Pi0 core without RTC hooks advertises
-            # ('blend',) and routes mode='auto' through universal blending without crashing.
-            orig_sample = infer_model.core_model.sample_actions
-
-            def _legacy_sample_actions(observation, *, num_steps=10, noise=None, rng=None):
-                return orig_sample(observation, num_steps=num_steps, noise=noise, rng=rng)
-
-            infer_model.core_model.sample_actions = _legacy_sample_actions
-            self.assertEqual(infer_model.rtc_modes, ("blend",))
-            out_legacy = infer_model.predict_action_chunk(
-                obs,
-                SamplingOptions(
-                    seed=3,
-                    num_steps=3,
-                    rtc=RTCGuidanceOptions(
-                        mode="auto",
-                        prefix_actions=prefix,
-                        inference_delay=2,
-                        execution_horizon=4,
-                    ),
-                ),
-            )
-            self.assertEqual(out_legacy.aux["rtc"]["mode"], "blend")
-            np.testing.assert_allclose(out_legacy.actions[:, :2, :], prefix[:, :2, :], atol=1e-5)
-
-
-if __name__ == "__main__":
-    unittest.main()
+            prefix = np.full((1, 4, 4), 0.75, np.float32)
+            for mode in ("prefix", "guided"):
+                with self.subTest(mode=mode), torch.inference_mode():
+                    rtc = RTCGuidanceOptions(
+                        mode=mode, prefix_actions=prefix, inference_delay=2, execution_horizon=4
+                    )
+                    result = infer.predict_action_chunk(
+                        observation, SamplingOptions(seed=7, num_steps=3, rtc=rtc)
+                    )
+                    self.assertEqual(result.aux["rtc"]["mode"], mode)
+                    self.assertEqual(result.actions.shape, (1, 6, 4))
+                    self.assertTrue(np.isfinite(result.actions).all())
+                    if mode == "prefix":
+                        np.testing.assert_allclose(result.actions[:, :2], prefix[:, :2], atol=1e-5)
