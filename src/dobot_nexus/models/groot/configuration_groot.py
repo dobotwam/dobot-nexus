@@ -101,8 +101,6 @@ def _inherit_training_codec(config, model, root):
     saved = load_config(root / "config_resolved.yaml", expected_task="train")
     if (root / "manifest.yaml").is_file():
         _validate_artifact_codec(saved, load_manifest(root)["model"])
-    if (root / "manifest.json").is_file():
-        _validate_artifact_codec(saved, _read_config(root / "manifest.json")["model"])
     allow_override = model.get("allow_artifact_codec_override", False)
     trained_tag = saved.model.get("embodiment_tag", "new_embodiment").lower()
     tag = str(model.get("embodiment_tag", trained_tag)).lower()
