@@ -19,6 +19,13 @@ model:
   image_size: [224, 224]
 
 runtime:
+  # Enable compile on GPU to optimize the prefix and suffix regions.
+  # Enable cuda_graph to replay the complete sampler after its first capture.
+  compile: false
+  compile_mode: max-autotune-no-cudagraphs
+  compile_preserve_precision: true
+  cuda_graph: false
+  cuda_graph_max_entries: 2
   device: auto
   autocast: auto  # "off" disables outer AMP; model-owned dtype casts remain active.
 

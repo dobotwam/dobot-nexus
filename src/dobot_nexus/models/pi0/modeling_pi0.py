@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import threading
 import time
 
 import torch
@@ -16,6 +17,7 @@ from dobot_nexus.core.contracts import (
 from dobot_nexus.models.base import BaseVLAModule
 from dobot_nexus.models.pi0.configuration_pi0 import Pi0Config, restore_token_limit
 from dobot_nexus.models.pi0.data_adapter_pi0 import Pi0DataAdapter
+from dobot_nexus.models.pi0.engine import TorchPi0Engine
 from dobot_nexus.models.pi0.training import load_core_checkpoint, load_core_source
 from dobot_nexus.modules.rtc import (
     guided_denoise_step,
@@ -27,6 +29,7 @@ from dobot_nexus.modules.rtc import (
 from dobot_nexus.modules.rtc.blending import apply_rtc_blend
 
 _LOGGER = logging.getLogger(__name__)
+_ENGINE_INIT_LOCK = threading.Lock()
 
 
 class Pi0Model(BaseVLAModule):
@@ -54,7 +57,10 @@ class Pi0Model(BaseVLAModule):
             _LOGGER.info("Pi0 inference parameters=%s compute=%s autocast=%s enabled=%s",
                          self.pi0_config.parameter_precision, self.pi0_config.precision,
                          self.pi0_config.autocast, self.pi0_config.inference_autocast_enabled)
-        self.core_source = load_core_source(config, enable_compile=self.pi0_config.torch_compile)
+        self.torch_engine = None
+        self.core_source = load_core_source(
+            config, enable_compile=self.pi0_config.torch_compile and mode == "train"
+        )
         core_config = self.core_source.Pi0Config(**self.pi0_config.core_kwargs())
         with torch.device("meta"):
             self.core_model = core_config.create()
@@ -85,6 +91,40 @@ class Pi0Model(BaseVLAModule):
                     gradient_checkpointing_kwargs={"use_reentrant": False}
                 )
         self.adapter = self._build_adapter(self.core_source.Observation)
+
+        if mode == "infer":
+            self._ensure_torch_engine()
+
+    def _ensure_torch_engine(self):
+        if (engine := getattr(self, "torch_engine", None)) is not None:
+            return engine
+        with _ENGINE_INIT_LOCK:
+            if getattr(self, "torch_engine", None) is None:
+                cfg = self.pi0_config
+                self.torch_engine = TorchPi0Engine(
+                    self.core_model, compile=cfg.torch_compile, cuda_graph=cfg.cuda_graph,
+                    compile_mode=cfg.torch_compile_mode,
+                    preserve_precision=cfg.torch_compile_preserve_precision,
+                    max_graphs=cfg.cuda_graph_max_entries,
+                )
+            return self.torch_engine
+
+    def reset_inference_acceleration(self):
+        if (engine := getattr(self, "torch_engine", None)) is not None:
+            engine.clear()
+
+    def _apply(self, fn, recurse=True):
+        self.reset_inference_acceleration()
+        return super()._apply(fn, recurse=recurse)
+
+    def train(self, mode=True):
+        if mode:
+            self.reset_inference_acceleration()
+        return super().train(mode)
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        self.reset_inference_acceleration()
+        super()._load_from_state_dict(*args, **kwargs)
 
     def _core_rtc_capabilities(self) -> tuple[bool, bool]:
         sample_fn = getattr(self.core_model, "sample_actions", None)
@@ -334,17 +374,21 @@ class Pi0Model(BaseVLAModule):
                 dtype=compute_dtype,
                 enabled=autocast_enabled,
             ):
-                actions = self.core_model.sample_actions(
+                engine = self._ensure_torch_engine()
+                actions = engine.sample_actions(
                     encoded.observation, **sample_kwargs, **model_kwargs
                 )
 
-        total_ms = (time.perf_counter() - started) * 1000.0
-        aux: dict[str, object] = {"raw_state": encoded.raw_state, "timing": {"total_ms": total_ms}}
+        host_actions = actions.detach().to(device="cpu", dtype=torch.float32)
+        model_ms = (time.perf_counter() - started) * 1000.0
+        aux: dict[str, object] = {"raw_state": encoded.raw_state}
         if rtc_aux is not None:
             aux["rtc"] = rtc_aux
-        output = self.adapter.decode_actions(actions, aux=aux)
+        output = self.adapter.decode_actions(host_actions, aux=aux)
         if rtc_mode == "blend" and rtc is not None:
             apply_rtc_blend(output, rtc, self.pi0_config.action_horizon)
+        total_ms = (time.perf_counter() - started) * 1000.0
+        output.timing.update({"model_ms": model_ms, "total_ms": total_ms})
         return output
 
     @property
@@ -363,6 +407,9 @@ class Pi0Model(BaseVLAModule):
     def inference_metadata(self) -> dict:
         return {
             "backend": "torch",
+            **(engine.metadata if (engine := getattr(self, "torch_engine", None)) is not None
+               else {"torch_compile": self.pi0_config.torch_compile,
+                     "cuda_graph": self.pi0_config.cuda_graph}),
             "autocast": self.pi0_config.autocast,
             "autocast_enabled": (
                 self.pi0_config.autocast == "auto"

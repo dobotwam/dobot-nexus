@@ -50,8 +50,11 @@ bash examples/train.sh \
 完整字段和适用范围见[精度参数表](precision.md)。
 
 推理噪声与 Euler 状态保持 FP32，外部传入 `SamplingOptions.noise` 不随权重降精度。
-`runtime.compile` 默认关闭；启用时仅编译部分算子，不保证与 eager 逐位一致。
-严格数值回归使用 eager，部署前比较同一份观测和噪声下的输出误差。
+`runtime.compile` 与 `runtime.cuda_graph` 默认关闭（以兼容 CPU 运行）；在 NVIDIA GPU 上可开启
+`runtime.cuda_graph=true`（`TorchPi0Engine` 整图捕获重放、预计算正弦时间嵌入并外提状态/掩码不变量，
+同时支持动态 `inference_delay` 的 `prefix` RTC 单图复用）及 `runtime.compile=true`
+（`runtime.compile_mode=max-autotune-no-cudagraphs|default`）。开启编译后不保证与 eager 逐位一致，
+严格数值回归使用 `runtime.compile=false`。
 
 Pi0 使用均值/标准差归一化。省略 `data.norm_stats_path` 时，训练会按动作分块和
 absolute/delta 设置计算统计量并缓存。自备统计文件必须匹配当前数据和动作语义。

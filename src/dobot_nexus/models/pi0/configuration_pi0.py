@@ -74,6 +74,11 @@ class Pi0Config:
     autocast: str = "auto"
     rtc: TrainRTCConfig = field(default_factory=TrainRTCConfig)
 
+    torch_compile_mode: str = "max-autotune-no-cudagraphs"
+    torch_compile_preserve_precision: bool = True
+    cuda_graph: bool = False
+    cuda_graph_max_entries: int = 2
+
     @classmethod
     def from_config(cls, config, *, mode: str) -> Pi0Config:
         if mode not in {"train", "infer"}:
@@ -92,8 +97,9 @@ class Pi0Config:
         if len(image_size) != 2:
             raise ValueError(f"Pi0 model.image_size must contain two values, got {image_size}.")
         legacy_backend = model.get("backend", {})
+        runtime = config.get("runtime", {})
         compute_precision = str(
-            model.get("precision", config.get("runtime", {}).get("precision", "bf16"))
+            model.get("precision", runtime.get("precision", "bf16"))
         )
         parameter_precision = str(
             model.get("parameter_precision", "fp32")
@@ -117,7 +123,11 @@ class Pi0Config:
             ),
             camera_mapping=camera_mapping,
             image_size=(image_size[0], image_size[1]),
-            torch_compile=bool(config.get("runtime", {}).get("compile", False)),
+            torch_compile=bool(runtime.get("compile", False)),
+            torch_compile_mode=runtime.get("compile_mode", cls.torch_compile_mode),
+            torch_compile_preserve_precision=bool(runtime.get("compile_preserve_precision", True)),
+            cuda_graph=bool(runtime.get("cuda_graph", False)),
+            cuda_graph_max_entries=int(runtime.get("cuda_graph_max_entries", 2)),
             rtc=rtc_cfg,
         )
         result.validate()
@@ -133,7 +143,7 @@ class Pi0Config:
                     "The aligned Pi0 operator requires model.parameter_precision='fp32' "
                     "during training."
                 )
-            runtime_precision = str(config.get("runtime", {}).get("precision", compute_precision))
+            runtime_precision = str(runtime.get("precision", compute_precision))
             runtime_dtype = _torch_dtype(runtime_precision, field="runtime precision")
             if runtime_dtype != result.torch_dtype:
                 raise ValueError(
@@ -181,6 +191,10 @@ class Pi0Config:
         }
 
     def validate(self) -> None:
+        if self.cuda_graph_max_entries <= 0:
+            raise ValueError("Pi0 cuda_graph_max_entries must be positive.")
+        if self.torch_compile_mode not in {"default", "max-autotune-no-cudagraphs"}:
+            raise ValueError("Pi0 compile_mode must disable compiler-owned CUDA Graphs.")
         _ = self.torch_dtype
         _ = self.parameter_torch_dtype
         _positive_token_limit(self.max_token_len)
