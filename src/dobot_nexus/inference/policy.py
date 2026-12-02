@@ -18,8 +18,19 @@ from dobot_nexus.core.artifacts import (
     verified_artifact_snapshot,
 )
 from dobot_nexus.core.config import clone_config, load_config
-from dobot_nexus.core.contracts import ObservationBatch, PolicyOutput, SamplingOptions
-from dobot_nexus.core.import_utils import build_model
+from dobot_nexus.core.contracts import (
+    ObservationBatch,
+    PolicyOutput,
+    RTCGuidanceOptions,
+    SamplingOptions,
+)
+from dobot_nexus.core.import_utils import build_model, import_from_string
+from dobot_nexus.inference.session import SessionOptions
+from dobot_nexus.modules.rtc import (
+    InferRTCConfig,
+    blend_action_chunks,
+    restore_artifact_rtc_config,
+)
 
 _ALLOWED_NUMPY_SCALARS = frozenset(
     np.dtype(code).type for code in np.typecodes["AllInteger"] + np.typecodes["AllFloat"] + "?US"
@@ -137,11 +148,18 @@ class InferencePolicy:
                 self.config.model[key] = trained
             restored_config = clone_config(training_config)
             if "data" in restored_config:
+                requested = self.config.get("data")
+                if requested:
+                    target = import_from_string(training_config.model.target)
+                    validate = getattr(target, "validate_artifact_data_overrides", None)
+                    if validate is not None:
+                        validate(requested, restored_config.data)
                 self.config.data = restored_config.data
             if "backend" in restored_config.model:
                 self.config.model.backend = restored_config.model.backend
             if "io" in training_config.model:
                 self.config.model.io = clone_config(training_config).model.io
+            restore_artifact_rtc_config(self.config.model, training_config.model, manifest_model)
             if "dependencies" not in self.config and "dependencies" in training_config:
                 self.config.dependencies = clone_config(training_config).dependencies
             files = self.manifest.get("files", {})
@@ -177,6 +195,19 @@ class InferencePolicy:
                     weights_only=True,
                 )
                 self.model.load_state_dict(state_dict, strict=True)
+        rtc = self.config.get("inference", {}).get("rtc")
+        if not self.supports_rtc and (rtc is None or isinstance(rtc, dict)):
+            rtc = {"mode": "off", **(rtc or {})}
+        self.rtc_config = InferRTCConfig.from_mapping(
+            rtc,
+            action_horizon=self.spec.action_horizon,
+        )
+        if not self.supports_rtc and (
+            self.rtc_config.enabled
+            or self.rtc_config.async_execution
+            or self.rtc_config.mode != "off"
+        ):
+            raise ValueError(f"Model {self.spec.model_name!r} does not support RTC.")
         requested_device = str(self.config.get("runtime", {}).get("device", "auto"))
         if requested_device == "auto":
             import torch
@@ -197,6 +228,39 @@ class InferencePolicy:
     def spec(self):
         return self.model.policy_spec
 
+    def _native_rtc_modes(self) -> tuple[str, ...]:
+        modes = getattr(self.model, "rtc_modes", ())
+        if isinstance(modes, tuple) and all(isinstance(item, str) for item in modes):
+            return modes
+        return ()
+
+    @property
+    def rtc_modes(self) -> tuple[str, ...]:
+        native = self._native_rtc_modes()
+        if native == ("off",):
+            return native
+        return tuple(dict.fromkeys(("off", "blend", *native)))
+
+    @property
+    def supports_rtc(self) -> bool:
+        return any(mode != "off" for mode in self.rtc_modes)
+
+    def resolve_rtc_mode(self, requested_mode: str = "auto") -> str:
+        mode = str(requested_mode).lower()
+        if mode == "off":
+            return "off"
+        if not self.supports_rtc:
+            raise ValueError(f"Model {self.spec.model_name!r} does not support RTC mode={mode!r}.")
+        native = self._native_rtc_modes()
+        if mode == "auto":
+            return native[0] if native else "blend"
+        if mode == "blend" or mode in native:
+            return mode
+        raise ValueError(
+            f"Model {self.spec.model_name!r} does not support native RTC mode={mode!r}; "
+            f"supported native modes={list(native)} (or use mode='blend')."
+        )
+
     @property
     def metadata(self) -> dict:
         payload = self.spec.to_dict()
@@ -206,11 +270,65 @@ class InferencePolicy:
                 "artifact": str(self.artifact_dir) if self.artifact_dir else None,
             }
         )
+        if self.rtc_config.enabled or self._native_rtc_modes():
+            payload["rtc"] = {
+                "enabled": self.rtc_config.enabled,
+                "default_mode": self.resolve_rtc_mode(self.rtc_config.mode),
+                "native_modes": list(self._native_rtc_modes()),
+            }
         return payload
 
     def load(self) -> None:
         """Compatibility lifecycle hook; construction performs the actual load."""
         self._loaded = True
+
+    def _resolve_rtc_options(
+        self,
+        explicit_rtc: RTCGuidanceOptions | None,
+        *,
+        batch_size: int,
+    ) -> tuple[RTCGuidanceOptions | None, str]:
+        if explicit_rtc is not None and not self.supports_rtc:
+            self.resolve_rtc_mode(explicit_rtc.mode)
+        if explicit_rtc is None or not explicit_rtc.active:
+            return None, "off"
+        prefix = explicit_rtc.prefix_actions
+        if prefix.shape[2] != self.spec.action_dim:
+            raise ValueError(
+                f"RTC prefix_actions expects action_dim={self.spec.action_dim}, "
+                f"got {prefix.shape[2]}."
+            )
+        if prefix.shape[0] not in (1, batch_size):
+            raise ValueError(
+                f"RTC prefix_actions batch {prefix.shape[0]} does not match "
+                f"observation batch {batch_size}."
+            )
+        if explicit_rtc.inference_delay >= self.spec.action_horizon:
+            raise ValueError(
+                f"RTC inference_delay ({explicit_rtc.inference_delay}) must be < "
+                f"action_horizon ({self.spec.action_horizon})."
+            )
+        requested = (
+            self.rtc_config.mode
+            if explicit_rtc.mode == "auto" and self.rtc_config.enabled
+            else explicit_rtc.mode
+        )
+        resolved_mode = self.resolve_rtc_mode(requested)
+        exec_horizon = explicit_rtc.execution_horizon
+        if exec_horizon is None:
+            exec_horizon = (
+                self.rtc_config.execution_horizon
+                if self.rtc_config.enabled
+                else min(self.spec.action_horizon, max(explicit_rtc.inference_delay + 8, 10))
+            )
+        exec_horizon = min(int(exec_horizon), int(self.spec.action_horizon))
+        resolved = replace(
+            explicit_rtc,
+            mode=resolved_mode,
+            prefix_actions=prefix[:, : self.spec.action_horizon],
+            execution_horizon=exec_horizon,
+        )
+        return resolved, resolved_mode
 
     def predict_chunk(
         self,
@@ -227,19 +345,51 @@ class InferencePolicy:
         missing = sorted(set(self.spec.camera_names) - set(canonical.images))
         if missing:
             raise KeyError(f"Policy observation is missing cameras: {missing}.")
-        resolved_options = options or SamplingOptions(
-            seed=self.config.get("inference", {}).get("seed"),
-            num_steps=self.config.get("inference", {}).get("num_steps"),
+        base_options = (
+            SamplingOptions(
+                seed=self.config.get("inference", {}).get("seed"),
+                num_steps=self.config.get("inference", {}).get("num_steps"),
+            )
+            if options is None
+            else options
+        )
+        resolved_rtc, rtc_mode = self._resolve_rtc_options(
+            getattr(base_options, "rtc", None), batch_size=canonical.batch_size
+        )
+        model_options = replace(
+            base_options,
+            rtc=resolved_rtc if rtc_mode in {"prefix", "guided"} else None,
         )
         with self._lock:
-            output = self.model.predict_action_chunk(canonical, resolved_options)
+            output = self.model.predict_action_chunk(canonical, model_options)
             # The backend may overwrite any of these fields on the next call.
+            actions_copy = output.actions.copy()
+            aux_snapshot = _snapshot_aux(output.aux)
+            if rtc_mode == "blend" and resolved_rtc is not None:
+                actions_copy = blend_action_chunks(
+                    actions_copy,
+                    resolved_rtc.prefix_actions,
+                    inference_delay=resolved_rtc.inference_delay,
+                    execution_horizon=resolved_rtc.execution_horizon or self.spec.action_horizon,
+                    schedule=resolved_rtc.prefix_schedule,
+                )
+                if isinstance(aux_snapshot, dict):
+                    aux_snapshot = {
+                        **aux_snapshot,
+                        "rtc": {
+                            "mode": "blend",
+                            "inference_delay": int(resolved_rtc.inference_delay),
+                            "execution_horizon": int(
+                                resolved_rtc.execution_horizon or self.spec.action_horizon
+                            ),
+                        },
+                    }
             output = replace(
                 output,
-                actions=output.actions.copy(),
+                actions=actions_copy,
                 valid_mask=None if output.valid_mask is None else output.valid_mask.copy(),
                 timing=output.timing.copy(),
-                aux=_snapshot_aux(output.aux),
+                aux=aux_snapshot,
             )
         expected = (canonical.batch_size, self.spec.action_horizon, self.spec.action_dim)
         if output.actions.shape != expected:
@@ -248,9 +398,7 @@ class InferencePolicy:
             )
         return output
 
-    def create_session(self, options=None):
-        from dobot_nexus.inference.session import PolicySession, SessionOptions
-
+    def resolve_session_options(self, options=None) -> SessionOptions:
         if options is None:
             options = SessionOptions(
                 execute_steps=int(
@@ -258,7 +406,26 @@ class InferencePolicy:
                 ),
                 seed=self.config.get("inference", {}).get("seed"),
                 num_steps=self.config.get("inference", {}).get("num_steps"),
+                rtc=self.rtc_config if self.rtc_config.enabled else None,
             )
+        return options
+
+    def validate_session_options(self, options: SessionOptions) -> None:
+        rtc = options.rtc
+        if not self.supports_rtc and rtc is not None and (
+            rtc.enabled or rtc.async_execution or rtc.mode != "off"
+        ):
+            raise ValueError("Policy does not support RTC sessions.")
+        validate = getattr(self.model, "validate_session_options", None)
+        if validate is not None:
+            validate(options)
+
+    def create_session(self, options=None):
+        from dobot_nexus.inference.session import AsyncPolicySession, PolicySession
+
+        options = self.resolve_session_options(options)
+        if options.rtc is not None and options.rtc.enabled and options.rtc.async_execution:
+            return AsyncPolicySession(self, options)
         return PolicySession(self, options)
 
     def warmup(self, observation: ObservationBatch | dict | None = None) -> PolicyOutput:

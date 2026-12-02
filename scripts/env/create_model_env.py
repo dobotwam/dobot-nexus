@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-MODEL_NAMES = ("pi05", "pi0")
+MODEL_NAMES = ("pi05", "pi0", "groot")
 
 
 def parse_args() -> argparse.Namespace:

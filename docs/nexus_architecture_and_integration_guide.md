@@ -15,7 +15,7 @@ src/dobot_nexus/
 ├── training/               # BCTrainer、Runtime、EMA、seed、训练恢复
 ├── inference/
 │   ├── policy.py           # 从 Artifact 装配模型、锁内快照输出并调用完整 action chunk 推理
-│   ├── session.py          # 缓存动作块、按 execute_steps 消费
+│   ├── session.py          # 同步 PolicySession 与后台重叠推理 AsyncPolicySession
 │   ├── handlers.py         # 普通预测请求、种子序列与计时
 │   ├── worker.py           # 串行执行阻塞任务和会话清理
 │   ├── server.py           # Nexus HTTP 接口
@@ -24,6 +24,7 @@ src/dobot_nexus/
 ├── algorithms/rltoken/     # Token、Actor/Critic、Replay、训练协调与角色拓扑
 ├── runtime/                # 执行协议、local/ 进程内后端与 ray/ 可选 RLinf 后端
 ├── modules/
+│   ├── rtc/                # 模型无关训推一体化 Real-Time Chunking 延迟采样、引导、融合与异步队列
 │   ├── value/              # 可复用 Value 网络、损失与输入处理
 │   ├── memory/             # 模型无关 FrameSample 记忆类型、位置编码、采样、Torch 层、会话与特征库
 │   └── serving/            # 模型无关 OpenPI 与 Memory WebSocket 协议适配器

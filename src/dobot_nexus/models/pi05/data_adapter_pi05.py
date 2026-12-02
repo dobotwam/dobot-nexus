@@ -97,6 +97,20 @@ class Pi05DataAdapter(BaseDataAdapter):
             model_kwargs=_move_model_kwargs(value.model_kwargs, device),
         )
 
+    def encode_prefix_actions(
+        self,
+        prefix_actions: Any,
+        raw_state: np.ndarray,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, int]:
+        """Encode robot-space prefix actions into static [B, H, model_action_dim] model space."""
+        horizon = int(self.config.action_horizon)
+        encoded = self.pipeline.encode_actions(prefix_actions, raw_state)
+        batch_size, valid_len, _ = encoded.shape
+        static = np.zeros((batch_size, horizon, self.config.model_action_dim), dtype=np.float32)
+        static[:, :valid_len] = encoded
+        return torch.from_numpy(static).to(device, non_blocking=True), valid_len
+
     def decode_actions(
         self,
         actions: Any,

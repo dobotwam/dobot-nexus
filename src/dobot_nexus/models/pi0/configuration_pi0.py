@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
 from dobot_nexus.core.config import resolve_autocast
+from dobot_nexus.modules.rtc import TrainRTCConfig
 
 _DEFAULT_CAMERAS = {
     "base": "base_0_rgb",
@@ -71,6 +72,7 @@ class Pi0Config:
     action_expert_variant: str = "gemma_300m"
     discrete_state_input: bool = False
     autocast: str = "auto"
+    rtc: TrainRTCConfig = field(default_factory=TrainRTCConfig)
 
     @classmethod
     def from_config(cls, config, *, mode: str) -> Pi0Config:
@@ -98,6 +100,7 @@ class Pi0Config:
             if mode == "train"
             else model.get("inference_parameter_precision", compute_precision)
         )
+        rtc_cfg = TrainRTCConfig.from_mapping(model.get("rtc"))
         result = cls(
             checkpoint=checkpoint,
             max_token_len=model.get("max_token_len", cls.max_token_len),
@@ -115,6 +118,7 @@ class Pi0Config:
             camera_mapping=camera_mapping,
             image_size=(image_size[0], image_size[1]),
             torch_compile=bool(config.get("runtime", {}).get("compile", False)),
+            rtc=rtc_cfg,
         )
         result.validate()
         if (mode == "infer" and result.torch_dtype == torch.float32
@@ -182,6 +186,7 @@ class Pi0Config:
         _positive_token_limit(self.max_token_len)
         if self.state_dim <= 0 or self.action_dim <= 0 or self.action_horizon <= 0:
             raise ValueError("Pi0 state/action dimensions and horizon must be positive.")
+        self.rtc.validate_horizon(self.action_horizon)
         if self.model_action_dim < max(self.state_dim, self.action_dim):
             raise ValueError("Pi0 public dimensions cannot exceed the 32-D operator boundary.")
         if self.num_steps <= 0:

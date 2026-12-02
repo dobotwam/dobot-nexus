@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,12 @@ class BaseVLAModule(nn.Module, ABC):
     def from_config(cls, config, *, mode: str) -> BaseVLAModule:
         raise NotImplementedError
 
+    @staticmethod
+    def validate_artifact_data_overrides(
+        requested: Mapping[str, Any], trained: Mapping[str, Any]
+    ) -> None:
+        """Optionally reject incompatible caller settings before restoring the Artifact's data."""
+
     @abstractmethod
     def build_train_dataloader(self, config):
         raise NotImplementedError
@@ -84,6 +91,17 @@ class BaseVLAModule(nn.Module, ABC):
     @abstractmethod
     def policy_spec(self) -> PolicySpec:
         raise NotImplementedError
+
+    @property
+    def rtc_modes(self) -> tuple[str, ...]:
+        """Ordered native RTC modes supported inside ``predict_action_chunk``.
+
+        When non-empty, ``rtc_modes[0]`` selects the model's preferred mode for
+        ``RTCGuidanceOptions(mode='auto')``. Models returning ``()`` automatically
+        receive universal chunk-space soft blending from ``InferencePolicy``.
+        Return ``("off",)`` to disable RTC.
+        """
+        return ()
 
     def get_param_groups(self, optim_config) -> Any:
         return self.parameters()

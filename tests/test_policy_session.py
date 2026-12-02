@@ -17,8 +17,8 @@ from dobot_nexus.inference.policy import InferencePolicy
 from dobot_nexus.inference.session import SessionOptions
 
 
-def make_policy(predict):
-    model = Mock(policy_spec=PolicySpec("stub", "cpu", ("base",), 1, 1, 2))
+def make_policy(predict, *, horizon=2):
+    model = Mock(policy_spec=PolicySpec("stub", "cpu", ("base",), 1, 1, horizon))
     model.predict_action_chunk.side_effect = predict
     with patch("dobot_nexus.inference.policy.build_model", return_value=model):
         return InferencePolicy({"model": {}, "runtime": {"device": "cpu"}})
@@ -206,19 +206,30 @@ class PolicySessionTest(unittest.TestCase):
                 self.assertFalse(lock.locked())
 
     def test_two_sessions_own_all_output_fields_before_unlock(self):
-        shared = PolicyOutput(np.zeros((1, 2, 1), np.float32), valid_mask=np.zeros((1, 2), bool),
-                              aux={"sample": np.zeros(1)})
+        for horizon, masks in (
+            (2, {1: [True, False], 8: [True, True]}),
+            (3, {1: [True, True, True], 8: [True, True, False]}),
+        ):
+            with self.subTest(horizon=horizon):
+                self._check_session_snapshots(horizon, masks)
+
+    def _check_session_snapshots(self, horizon, masks):
+        shared = PolicyOutput(
+            np.zeros((1, horizon, 1), np.float32),
+            valid_mask=np.zeros((1, horizon), bool),
+            aux={"sample": np.zeros(1)},
+        )
         outputs = {}
 
         def predict(obs, options):
             n = int(obs.state[0, 0])
-            shared.actions[0, :, 0] = [n, n + 1]
-            shared.valid_mask[0] = [True, n == 8]
+            shared.actions[0, :, 0] = np.arange(n, n + horizon)
+            shared.valid_mask[0] = masks[n]
             shared.timing["ms"] = n
             shared.aux["sample"][0] = n
             return shared
 
-        policy = make_policy(predict)
+        policy = make_policy(predict, horizon=horizon)
         a, b = (policy.create_session(SessionOptions(2)) for _ in range(2))
         predict_chunk, lock = policy.predict_chunk, policy._lock
         a_released, b_finished = Event(), Event()
@@ -251,8 +262,8 @@ class PolicySessionTest(unittest.TestCase):
             np.testing.assert_array_equal(first.result(timeout=10), [[1]])
         for session, n in ((a, 1), (b, 8)):
             output = outputs[n]
-            np.testing.assert_array_equal(session.act(observation(n)), [[n if n == 1 else n + 1]])
-            np.testing.assert_array_equal(output.actions.ravel(), [n, n + 1])
-            np.testing.assert_array_equal(output.valid_mask[0], [True, n == 8])
+            np.testing.assert_array_equal(session.act(observation(n)), [[n + int(masks[n][1])]])
+            np.testing.assert_array_equal(output.actions.ravel(), np.arange(n, n + horizon))
+            np.testing.assert_array_equal(output.valid_mask[0], masks[n])
             self.assertEqual(output.timing, {"ms": n})
             np.testing.assert_array_equal(output.aux["sample"], [n])

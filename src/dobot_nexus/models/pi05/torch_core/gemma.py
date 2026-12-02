@@ -144,7 +144,12 @@ class RMSNorm(nn.Module):
             nn.init.zeros_(self.ada_modulation.bias)
 
     def forward(
-        self, x: torch.Tensor, cond: torch.Tensor | None = None, *, inference_ops=None, modulation=None
+        self,
+        x: torch.Tensor,
+        cond: torch.Tensor | None = None,
+        *,
+        inference_ops=None,
+        modulation=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Forward pass.
 
@@ -176,7 +181,7 @@ class RMSNorm(nn.Module):
             modulation = (self.ada_modulation(cond.to(target_dtype)) if inference_ops is None
                           else inference_ops.project(self.ada_modulation, cond.to(target_dtype)))
         scale, shift, gate = torch.chunk(modulation, 3, dim=-1)
-        if x.dim() == 3:
+        if x.dim() == 3 and scale.dim() == 2:
             scale = scale.unsqueeze(-2)
             shift = shift.unsqueeze(-2)
             gate = gate.unsqueeze(-2)
@@ -314,13 +319,29 @@ class Attention(nn.Module):
 
             B, T, _ = x.shape
             if self.k_proj[i] is None:
-                qkv = (self.q_proj[i](x) if inference_ops is None else inference_ops.project(self.q_proj[i], x))
+                qkv = (
+                    self.q_proj[i](x)
+                    if inference_ops is None
+                    else inference_ops.project(self.q_proj[i], x)
+                )
                 qkv = qkv.reshape(B, T, 3, self.num_heads, self.head_dim)
                 q, k, v = qkv.unbind(dim=2)
             else:
-                q = (self.q_proj[i](x) if inference_ops is None else inference_ops.project(self.q_proj[i], x)).reshape(B, T, self.num_heads, self.head_dim)
-                k = (self.k_proj[i](x) if inference_ops is None else inference_ops.project(self.k_proj[i], x)).reshape(B, T, self.num_kv_heads, self.head_dim)
-                v = (self.v_proj[i](x) if inference_ops is None else inference_ops.project(self.v_proj[i], x)).reshape(B, T, self.num_kv_heads, self.head_dim)
+                q = (
+                    self.q_proj[i](x)
+                    if inference_ops is None
+                    else inference_ops.project(self.q_proj[i], x)
+                ).reshape(B, T, self.num_heads, self.head_dim)
+                k = (
+                    self.k_proj[i](x)
+                    if inference_ops is None
+                    else inference_ops.project(self.k_proj[i], x)
+                ).reshape(B, T, self.num_kv_heads, self.head_dim)
+                v = (
+                    self.v_proj[i](x)
+                    if inference_ops is None
+                    else inference_ops.project(self.v_proj[i], x)
+                ).reshape(B, T, self.num_kv_heads, self.head_dim)
 
             q_parts.append(q)
             k_parts.append(k)
@@ -530,8 +551,13 @@ class Block(nn.Module):
                 if i == len(xs) - 1 and self.memory_modulation is not None:
                     if memory_tokens is None:
                         raise ValueError("Action expert requires memory tokens.")
-                    ffn_input = self.memory_modulation(x, memory_tokens, memory_mask,
-                                                       cached_kv=memory_kv, inference_ops=inference_ops)
+                    ffn_input = self.memory_modulation(
+                        x,
+                        memory_tokens,
+                        memory_mask,
+                        cached_kv=memory_kv,
+                        inference_ops=inference_ops,
+                    )
                 x_norm, gate = self.pre_ffw_norms[i](
                     ffn_input, adarms_cond[i], inference_ops=inference_ops,
                     modulation=(cached_modulations[1] if cached_modulations is not None
@@ -626,7 +652,9 @@ class Module(nn.Module):
 
         # Expand mask: (B, T, S) -> (B, 1, T, S)
         mask = mask.unsqueeze(1)
-        if (inference_ops is not None or cached_modulations is not None or memory_kv is not None) and self.training:
+        if (
+            inference_ops is not None or cached_modulations is not None or memory_kv is not None
+        ) and self.training:
             raise RuntimeError("Pi0.5 inference operators require eval mode.")
         # The same positions serve every layer and both Q and K.
         rotary = (inference_ops.rope_angles(positions, self.configs[0].head_dim)
@@ -666,10 +694,21 @@ class Module(nn.Module):
                     use_reentrant=self.gradient_checkpointing_use_reentrant,
                 )
             else:
-                xs, new_kv = layer(xs, layer_kv, positions, mask, adarms_cond,
-                                   memory_tokens, memory_mask, inference_ops, rotary,
-                                   cached_modulations[2*i:2*i+2] if cached_modulations is not None else None,
-                                   memory_kv[i] if memory_kv is not None else None)
+                xs, new_kv = layer(
+                    xs,
+                    layer_kv,
+                    positions,
+                    mask,
+                    adarms_cond,
+                    memory_tokens,
+                    memory_mask,
+                    inference_ops,
+                    rotary,
+                    cached_modulations[2 * i : 2 * i + 2]
+                    if cached_modulations is not None
+                    else None,
+                    memory_kv[i] if memory_kv is not None else None,
+                )
             new_layer_kv_caches.append(new_kv)
 
         # Return the list of per-layer KV caches

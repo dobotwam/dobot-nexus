@@ -72,3 +72,26 @@ from dobot_nexus.modules.value.distributions import expected_value
                     str(installed_module.with_name("requirements.txt")), str(error.exception)
                 )
                 self.assertIn(f"found {installed or 'missing'}", str(error.exception))
+
+    def test_b300_fusion_planner_failure_disables_cudnn_once(self):
+        torch = mock.Mock()
+        torch.cuda.is_available.return_value = True
+        torch.cuda.is_bf16_supported.return_value = True
+        torch.cuda.get_device_capability.return_value = (10, 3)
+        torch.backends.cuda.cudnn_sdp_enabled.return_value = True
+        torch.backends.cudnn.is_available.return_value = True
+        planner = torch.ops.aten._scaled_dot_product_cudnn_attention
+        planner.side_effect = RuntimeError("cuDNN frontend: no execution plan")
+        modules = {"torch": torch, "dobot_nexus.models": None, "dobot_nexus.algorithms": None}
+        with (
+            mock.patch.dict(sys.modules, modules),
+            mock.patch.object(fusion, "_sdpa_configured", False),
+            self.assertLogs(fusion.__name__, level="WARNING"),
+        ):
+            fusion.configure_cuda_sdpa_for_fusion()
+            fusion.configure_cuda_sdpa_for_fusion()
+        torch.zeros.assert_called_once_with((1, 1, 1, 72), device="cuda", dtype=torch.bfloat16)
+        q = torch.zeros.return_value
+        torch.nn.functional.scaled_dot_product_attention.assert_called_once_with(q, q, q)
+        planner.assert_called_once_with(q, q, q, None, False)
+        torch.backends.cuda.enable_cudnn_sdp.assert_called_once_with(False)

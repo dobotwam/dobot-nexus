@@ -26,7 +26,7 @@ usage() {
     "  examples/infer.sh --model MODEL --artifact PATH --serve [options]" \
     "" \
     "Models:" \
-    "  pi05, pi0" \
+    "  pi05, pi0, groot" \
     "" \
     "Options:" \
     "  --model MODEL            Model family (required)" \
@@ -65,8 +65,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${MODEL}" in
-  pi05|pi0) ;;
-  *) printf 'Model must be one of: pi05, pi0.\n' >&2; usage >&2; exit 2 ;;
+  pi05|pi0|groot) ;;
+  *) printf 'Model must be one of: pi05, pi0, groot.\n' >&2; usage >&2; exit 2 ;;
 esac
 if [[ -z "${ARTIFACT}" ]]; then
   usage >&2

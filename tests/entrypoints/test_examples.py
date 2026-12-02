@@ -17,6 +17,7 @@ TRAIN_CONFIGS = EXAMPLES / "configs" / "train"
 INFER_CONFIGS = EXAMPLES / "configs" / "infer"
 RECIPES = EXAMPLES / "recipes"
 BC_CONFIGS = {
+    "groot": TRAIN_CONFIGS / "groot.yaml",
     "pi0": TRAIN_CONFIGS / "pi0.yaml",
     "pi05": TRAIN_CONFIGS / "pi05.yaml",
 }
@@ -24,15 +25,20 @@ BC_CONFIGS = {
 
 class UserExamplesTest(unittest.TestCase):
     def test_documented_pi0_memory_infer_command(self):
-        template = INFER_CONFIGS / "pi0_memory.yaml"
-        command, = [shlex.split(line[2:]) for line in template.read_text().splitlines()
-                    if line.startswith("# python -m ")]
-        self.assertEqual(command[:3], ["python", "-m", "dobot_nexus.models.pi0.memory.infer"])
-        self.assertEqual(ROOT / command[command.index("--config") + 1], template)
-        result = subprocess.run([sys.executable, *command[1:], "--help"], cwd=ROOT,
-                                capture_output=True, text=True, check=True, timeout=30)
-        for flag in ("--config", "--input", "--output"):
-            self.assertIn(flag, result.stdout)
+        for name, module in (
+            ("pi0_memory.yaml", "dobot_nexus.models.pi0.memory.infer"),
+            ("groot_memory.yaml", "dobot_nexus.models.groot.memory.infer"),
+        ):
+            with self.subTest(config=name):
+                template = INFER_CONFIGS / name
+                command, = [shlex.split(line[2:]) for line in template.read_text().splitlines()
+                            if line.startswith("# python -m ")]
+                self.assertEqual(command[:3], ["python", "-m", module])
+                self.assertEqual(ROOT / command[command.index("--config") + 1], template)
+                result = subprocess.run([sys.executable, *command[1:], "--help"], cwd=ROOT,
+                                        capture_output=True, text=True, check=True, timeout=30)
+                for flag in ("--config", "--input", "--output"):
+                    self.assertIn(flag, result.stdout)
 
     def test_launchers_keep_the_callers_python_after_changing_directory(self):
         with tempfile.TemporaryDirectory(prefix="nexus caller ") as directory:
@@ -43,7 +49,8 @@ class UserExamplesTest(unittest.TestCase):
                 "import json, os, sys\n"
                 "if sys.argv[1] == '-c':\n"
                 "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
-                "print(json.dumps({'python': sys.argv[0], 'cwd': os.getcwd(), 'args': sys.argv[1:]}))\n"
+                "print(json.dumps({'python': sys.argv[0], 'cwd': os.getcwd(), "
+                "'args': sys.argv[1:]}))\n"
             )
             probe.chmod(0o755)
             executable = caller / ".venv/bin/python"
@@ -56,7 +63,8 @@ class UserExamplesTest(unittest.TestCase):
                  ["-m", "dobot_nexus.cli.main", "train"]),
                 ("train.sh", ["--config", str(BC_CONFIGS["pi05"]), "--gpus", "0,1"],
                  ["-m", "torch.distributed.run"]),
-                ("infer.sh", ["--model", "pi05", "--artifact", "artifact", "--input", "observation.npz"],
+                ("infer.sh", ["--model", "pi05", "--artifact", "artifact",
+                              "--input", "observation.npz"],
                  ["-m", "dobot_nexus.cli.main", "infer"]),
                 ("infer.sh", ["--model", "pi05", "--artifact", "artifact", "--serve"],
                  ["-m", "dobot_nexus.cli.main", "serve"]),
@@ -110,7 +118,7 @@ class UserExamplesTest(unittest.TestCase):
                 "    'devices': os.environ['CUDA_VISIBLE_DEVICES']}))\n"
             )
             probe.chmod(0o755)
-            for model in ("pi0", "pi05"):
+            for model in BC_CONFIGS:
                 for launcher in ("auto", "local", "accelerate"):
                     with self.subTest(model=model, launcher=launcher):
                         result = subprocess.run(
@@ -130,7 +138,7 @@ class UserExamplesTest(unittest.TestCase):
                         self.assertIn(f"launcher={expected} fsdp=false", result.stderr)
 
     def test_same_training_template_selects_single_or_multiple_gpu_runtime(self):
-        for model in ("pi0", "pi05"):
+        for model in BC_CONFIGS:
             for gpus, launcher, fsdp in (("0", "local", "false"),
                                          ("0,1", "accelerate", "true")):
                 with self.subTest(model=model, gpus=gpus):
@@ -161,12 +169,17 @@ class UserExamplesTest(unittest.TestCase):
             subprocess.run(["bash", "-n", str(script)], check=True)
 
         expected_configs = {
+            "groot.yaml",
+            "groot_recap.yaml",
+            "groot_memory.yaml",
             "pi0.yaml",
             "pi0_recap.yaml",
             "pi0_memory.yaml",
+            "pi0_rtc.yaml",
             "pi05.yaml",
             "pi05_recap.yaml",
             "pi05_memory.yaml",
+            "pi05_rtc.yaml",
         }
         self.assertEqual(
             {path.name for path in TRAIN_CONFIGS.glob("*.yaml")},
@@ -196,7 +209,12 @@ class UserExamplesTest(unittest.TestCase):
         for path in INFER_CONFIGS.glob("*.yaml"):
             config = load_config(path, expected_task="infer")
             self.assertEqual(config.task, "infer")
-            if path.name in {"pi0_recap.yaml", "pi0_memory.yaml"}:
+            if path.name in {
+                "pi0_recap.yaml",
+                "pi0_memory.yaml",
+                "groot_recap.yaml",
+                "groot_memory.yaml",
+            }:
                 self.assertEqual(config.server.host, "127.0.0.1")
 
         self.assertEqual(list(EXAMPLES.rglob("norm_stats.json")), [])
@@ -262,7 +280,7 @@ class UserExamplesTest(unittest.TestCase):
             checkpoint = root / "checkpoint"
             dataset.mkdir()
             checkpoint.mkdir()
-            for model in ("pi0", "pi05"):
+            for model in BC_CONFIGS:
                 with self.subTest(model=model):
                     result = subprocess.run(
                         [
@@ -335,7 +353,7 @@ class UserExamplesTest(unittest.TestCase):
             artifact.mkdir()
             observation.touch()
 
-            for model in ("pi05", "pi0"):
+            for model in BC_CONFIGS:
                 with self.subTest(model=model):
                     command = [
                         str(EXAMPLES / "infer.sh"),

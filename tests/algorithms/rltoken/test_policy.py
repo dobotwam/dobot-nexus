@@ -5,14 +5,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from dobot_nexus.algorithms.rltoken.artifacts import retain_feature_bundle, write_model_bundle
 from dobot_nexus.algorithms.rltoken.identity import content_digest
 from dobot_nexus.algorithms.rltoken.policy import RLTokenPolicy
 from dobot_nexus.core.config import _wrap
-from dobot_nexus.core.contracts import SamplingOptions
-from dobot_nexus.inference.policy import InferencePolicy
+from dobot_nexus.core.contracts import RTCGuidanceOptions, SamplingOptions
+from dobot_nexus.inference import AsyncPolicySession, InferencePolicy, SessionOptions
+from dobot_nexus.modules.serving.openpi import build_openpi_metadata
 
 from .fakes import TinyFeatureModel, observation
 
@@ -21,8 +23,12 @@ class PolicyTest(unittest.TestCase):
     def test_deployment_restores_phase_routing_and_requires_live_signal(self):
         from .test_routing import SWITCH, flagged
         config = self.make_config()
-        config.algorithm = _wrap(dict(target="dobot_nexus.algorithms.rltoken.training:RLTokenTrainer",
-                                      policy_switch=SWITCH))
+        config.algorithm = _wrap(
+            dict(
+                target="dobot_nexus.algorithms.rltoken.training:RLTokenTrainer",
+                policy_switch=SWITCH,
+            )
+        )
         policy = RLTokenPolicy(config, mode="infer")
         root = self.root / "phase-deployment"
         write_model_bundle(root, policy, config)
@@ -31,7 +37,9 @@ class PolicyTest(unittest.TestCase):
         loaded = RLTokenPolicy(config, mode="infer")
         self.assertEqual(loaded.policy_switch.execution_scope, "critical_phase")
         calls = []
-        hook = loaded.actor.register_forward_pre_hook(lambda module, args: calls.append(len(args[0])))
+        hook = loaded.actor.register_forward_pre_hook(
+            lambda module, args: calls.append(len(args[0]))
+        )
         self.addCleanup(hook.remove)
         with self.assertRaisesRegex(ValueError, "rlt_switch_flags"):
             loaded.predict_action_chunk(observation(), SamplingOptions())
@@ -183,6 +191,39 @@ class PolicyTest(unittest.TestCase):
             shutil.rmtree(moved / "deployment/features")
             with self.assertRaisesRegex(FileNotFoundError, "feature manifest"):
                 InferencePolicy(inference)
+
+    def test_deployed_policy_disables_rtc_and_requires_full_chunks(self):
+        config = self.make_config()
+        policy = InferencePolicy(config)
+        self.assertFalse(policy.supports_rtc)
+        self.assertEqual(policy.rtc_modes, ("off",))
+        cameras = {name: name for name in policy.spec.camera_names}
+        self.assertFalse(build_openpi_metadata(policy, camera_mapping=cameras)["supports_rtc"])
+        obs = observation()
+        prefix = np.full((1, 1, 2), 99.0, dtype=np.float32)
+        for mode in ("blend", "auto", "prefix", "guided"):
+            for actions in (prefix, None):
+                with self.subTest(mode=mode, prefix=actions is not None):
+                    rtc = RTCGuidanceOptions(mode=mode, prefix_actions=actions)
+                    with self.assertRaisesRegex(ValueError, "does not support RTC"):
+                        policy.predict_chunk(obs, SamplingOptions(rtc=rtc))
+        with self.assertRaisesRegex(ValueError, "execute_steps == chunk_size"):
+            policy.create_session(SessionOptions(1))
+        for rtc in (
+            {"mode": "auto"},
+            {"mode": "blend"},
+            {"enabled": True},
+            {"async_execution": True},
+            {"enabled": True, "async_execution": True},
+        ):
+            with self.subTest(rtc=rtc), self.assertRaisesRegex(ValueError, "does not support RTC"):
+                policy.create_session(SessionOptions(2, rtc=rtc))
+        with self.assertRaisesRegex(ValueError, "does not support RTC"):
+            AsyncPolicySession(policy, SessionOptions(2))
+        self.assertEqual(policy.create_session().act(obs).shape, (1, 2))
+        config.inference = {"rtc": {"mode": "blend"}}
+        with self.assertRaisesRegex(ValueError, "does not support RTC"):
+            InferencePolicy(config)
 
     def test_learner_does_not_construct_provider_or_offline_loader(self):
         policy = RLTokenPolicy(self.make_config(), mode="train")

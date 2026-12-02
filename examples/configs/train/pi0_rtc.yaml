@@ -1,0 +1,13 @@
+# Pi0 Training-Time Real-Time Chunking (TTAC / Training-Time RTC) template.
+extends: pi0.yaml
+
+exp:
+  name: pi0_rtc
+
+model:
+  rtc:
+    enabled: true
+    max_delay: 10
+    delay_distribution: exp
+    exp_decay: 0.35
+    zero_delay_prob: 0.2

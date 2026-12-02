@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 
-from dobot_nexus.core.contracts import SamplingOptions
+from dobot_nexus.core.contracts import RTCGuidanceOptions, SamplingOptions
 
 
 class PredictionHandler:
@@ -22,7 +22,13 @@ class PredictionHandler:
         self._request_index = 0
         self._lock = threading.Lock()
 
-    def __call__(self, observation, *, replay_seed=None):
+    def __call__(
+        self,
+        observation,
+        *,
+        replay_seed=None,
+        rtc: RTCGuidanceOptions | dict | None = None,
+    ):
         if replay_seed is None:
             with self._lock:
                 index = self._request_index
@@ -32,10 +38,13 @@ class PredictionHandler:
             if type(replay_seed) is not int or not -(2**63) <= replay_seed < 2**64:
                 raise ValueError("replay_seed must be a Torch integer seed")
             seed = replay_seed
-        started = time.monotonic()
-        output = self.policy.predict_chunk(
-            observation, SamplingOptions(seed=seed, num_steps=self.num_steps)
+        options = (
+            SamplingOptions(seed=seed, num_steps=self.num_steps)
+            if rtc is None
+            else SamplingOptions(seed=seed, num_steps=self.num_steps, rtc=rtc)
         )
+        started = time.monotonic()
+        output = self.policy.predict_chunk(observation, options)
         timing = {"infer_ms": (time.monotonic() - started) * 1000}
         model_ms = output.timing.get("model_ms", output.timing.get("total_ms"))
         if model_ms is not None:

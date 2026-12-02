@@ -19,7 +19,7 @@ def trainer_class(config):
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Train using the configured algorithm.")
-    parser.add_argument("--config", required=True)
+    parser.add_argument("--config", required=True, help="Training YAML path or packaged 'groot'.")
     parser.add_argument("overrides", nargs="*")
     args = parser.parse_args(argv)
     config = load_config(args.config, list(args.overrides), expected_task="train")

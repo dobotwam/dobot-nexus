@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import unittest
+from importlib.util import resolve_name
 from pathlib import Path
 
 from dobot_nexus.core.config import Config
@@ -15,9 +16,15 @@ def absolute_imports(path):
     for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
         if isinstance(node, ast.Import):
             yield from (alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.level == 0:
-            yield node.module or ""
-            yield from (f"{node.module}.{alias.name}" for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if node.level:
+                if not path.is_relative_to(ROOT / "src"):
+                    continue
+                package = ".".join(path.parent.relative_to(ROOT / "src").parts)
+                module = resolve_name("." * node.level + module, package)
+            yield module
+            yield from (f"{module}.{alias.name}" for alias in node.names)
 
 
 class RepositoryStructureTest(unittest.TestCase):
@@ -58,24 +65,27 @@ class RepositoryStructureTest(unittest.TestCase):
                     self.assertNotIn(name.split(".")[0], forbidden, str(path))
                     self.assertNotIn(".openpi_jax", name, str(path))
 
-    def test_pi_operator_sources_are_owned_by_each_model(self) -> None:
-        for model_name in ("pi0", "pi05"):
+    def test_operator_sources_are_owned_by_each_model(self) -> None:
+        models = ("pi0", "pi05", "groot")
+        for model_name in models:
             model_root = ROOT / "src/dobot_nexus/models" / model_name
             local_core = model_root / (
-                "torch_core" if model_name == "pi05" else "training/vendor/rlinf_core"
+                "training/vendor/rlinf_core" if model_name == "pi0" else "torch_core"
             )
-            self.assertTrue((local_core / "pi0.py").is_file())
-            self.assertTrue((local_core / "LICENSE").is_file())
-            source = (local_core if model_name == "pi05" else model_root / "training") / "source.py"
-            self.assertTrue(source.is_file())
+            operator = "groot_n1d7.py" if model_name == "groot" else "pi0.py"
+            for file in ("LICENSE", "NOTICE.md", operator):
+                self.assertTrue((local_core / file).is_file())
+            if model_name != "groot":
+                source = local_core if model_name == "pi05" else model_root / "training"
+                self.assertTrue((source / "source.py").is_file())
             self.assertTrue((model_root / "training/checkpoint.py").is_file())
             self.assertTrue((model_root / "data/pipeline.py").is_file())
-            other = "pi0" if model_name == "pi05" else "pi05"
             for path in model_root.rglob("*.py"):
                 for name in absolute_imports(path):
                     self.assertNotIn(name.split(".")[0], {"rlinf", "ray", "omegaconf"}, str(path))
-                    self.assertFalse(name.startswith(f"dobot_nexus.models.{other}."), str(path))
-                    self.assertNotEqual(name, f"dobot_nexus.models.{other}", str(path))
+                    for other in set(models) - {model_name}:
+                        self.assertFalse(name.startswith(f"dobot_nexus.models.{other}."), str(path))
+                        self.assertNotEqual(name, f"dobot_nexus.models.{other}", str(path))
 
 
 if __name__ == "__main__":

@@ -11,6 +11,50 @@ from tempfile import NamedTemporaryFile
 from dobot_nexus.core.config import Config, save_config
 
 
+class _ExperimentLocked(RuntimeError):
+    pass
+
+
+def _acquire_writer_lock(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        raise _ExperimentLocked("Another experiment writer holds the lock.") from exc
+
+
+def _write_run_config(config, run_dir):
+    (run_dir / "logs").mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=run_dir, prefix=".config_resolved.", delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        save_config(config, staged)
+        staged.replace(run_dir / "config_resolved.yaml")
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def save_run_config(config: Config, run_dir: Path, *, runtime=None, write_config=None) -> None:
+    """Publish the run config on rank zero and report write failures to every rank."""
+    error = None
+    if runtime is None or runtime.is_main_process:
+        try:
+            if write_config is None:
+                run_dir.mkdir(parents=True, exist_ok=True)
+                with (run_dir / ".experiment.lock").open("a+b") as lock:
+                    _acquire_writer_lock(lock.fileno())
+                    _write_run_config(config, run_dir)
+            else:
+                write_config(config)
+        except _ExperimentLocked as exc:
+            error = str(exc)
+        except Exception as exc:
+            error = f"Cannot save resolved config in {run_dir}: {type(exc).__name__}: {exc}"
+    if runtime is not None:
+        error = runtime.broadcast_object(error)
+    if error is not None:
+        raise RuntimeError(error)
+
+
 @dataclass
 class Experiment:
     config: Config
@@ -25,14 +69,8 @@ class Experiment:
     def write_resolved_config(self, config=None):
         if self._writer_pid != os.getpid():
             return
-        with NamedTemporaryFile(dir=self.run_dir, prefix=".config_resolved.", delete=False) as tmp:
-            path = Path(tmp.name)
-        try:
-            save_config(self.config if config is None else config, path)
-            os.replace(path, self.run_dir / "config_resolved.yaml")
-            self.resolved_config_written = True
-        finally:
-            path.unlink(missing_ok=True)
+        _write_run_config(self.config if config is None else config, self.run_dir)
+        self.resolved_config_written = True
 
     def close(self):
         if self._file_handler is not None:
@@ -90,22 +128,23 @@ class Experiment:
                 run_dir.mkdir(parents=True, exist_ok=True)
                 fd = os.open(run_dir / ".experiment.lock", os.O_CREAT | os.O_RDWR, 0o644)
                 experiment._lock_fd = fd
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as exc:
-                    raise RuntimeError("Another experiment writer holds the lock.") from exc
+                _acquire_writer_lock(fd)
                 experiment._writer_pid = os.getpid()
                 overwrite = exp_cfg.get("overwrite", False)
                 if not isinstance(overwrite, bool):
                     raise ValueError("exp.overwrite must be a boolean.")
                 if not config.get("train", {}).get("resume_from"):
-                    outputs = (run_dir / key for key in ("checkpoints", "token", "rltoken", "cache"))
+                    outputs = (
+                        run_dir / key for key in ("checkpoints", "token", "rltoken", "cache")
+                    )
                     saved = any(path.is_dir() and any(path.iterdir()) for path in outputs)
                     if saved and overwrite:
                         raise RuntimeError("Refusing to overwrite saved artifacts.")
                     if not overwrite and (saved or (run_dir / "config_resolved.yaml").exists()):
-                        raise RuntimeError("Populated run directory. Use a distinct exp.name, "
-                                           "exp.auto_suffix=true, train.resume_from=..., or exp.overwrite=true.")
+                        raise RuntimeError(
+                            "Populated run directory. Use a distinct exp.name, "
+                            "exp.auto_suffix=true, train.resume_from=..., or exp.overwrite=true."
+                        )
                     experiment.write_resolved_config()
                 (run_dir / "logs").mkdir(exist_ok=True)
                 handler = logging.FileHandler(run_dir / "logs" / f"{config.task}.log")

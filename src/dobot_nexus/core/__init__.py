@@ -3,6 +3,7 @@ from dobot_nexus.core.contracts import (
     ObservationBatch,
     PolicyOutput,
     PolicySpec,
+    RTCGuidanceOptions,
     SamplingOptions,
     TrainOutput,
     TrainResult,
@@ -13,9 +14,9 @@ __all__ = [
     "ObservationBatch",
     "PolicyOutput",
     "PolicySpec",
+    "RTCGuidanceOptions",
     "SamplingOptions",
     "TrainOutput",
     "TrainResult",
     "load_config",
 ]
-

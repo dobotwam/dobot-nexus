@@ -1,0 +1,12 @@
+# Install this file inside the dedicated GR00T virtual environment.
+-r ../../../../requirements.txt
+
+# GR00T owns its Transformers/tokenizers and Diffusers stack; Pi models do not use them.
+transformers==4.57.3
+tokenizers==0.22.2
+diffusers>=0.30,<0.36
+datasets
+lerobot>=0.3,<0.5
+Pillow
+torchvision
+einops

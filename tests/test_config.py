@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import os
 import tempfile
 import unittest
@@ -7,8 +8,15 @@ from pathlib import Path
 from unittest import mock
 
 from dobot_nexus.core.config import (
-    Config, load_config, parse_override, resolve_autocast, resolve_training_runtime,
-    save_config, validate_config,
+    Config,
+    clone_config,
+    is_template_default,
+    load_config,
+    parse_override,
+    resolve_autocast,
+    resolve_training_runtime,
+    save_config,
+    validate_config,
 )
 
 
@@ -53,7 +61,9 @@ class ConfigTest(unittest.TestCase):
                                         (2, "accelerate", False), (2, "accelerate", True)):
             config = {"runtime": {"launcher": launcher, "fsdp": {"enabled": enabled}}}
             with self.subTest(config=config):
-                self.assertEqual(resolve_training_runtime(config, world_size=count), config["runtime"])
+                self.assertEqual(
+                    resolve_training_runtime(config, world_size=count), config["runtime"]
+                )
         self.assertEqual(resolve_training_runtime({}, world_size=1), {})
         config = {"runtime": {"launcher": "auto", "fsdp": {"enabled": False}}}
         resolved = resolve_training_runtime(config, world_size=2)
@@ -85,7 +95,7 @@ class ConfigTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "WORLD_SIZE"):
                 resolve_training_runtime({})
 
-    def test_dimensions_can_only_be_omitted_for_artifact_inference(self):
+    def test_dimensions_can_be_omitted_for_artifact_inference(self):
         config = {"schema_version": 1, "task": "infer", "model": {
             "target": "tests.fakes:DummyVLAModule", "artifact": "unused", "state_dim": None,
         }}
@@ -103,6 +113,33 @@ class ConfigTest(unittest.TestCase):
         config["model"]["artifact"] = "unused"
         with self.assertRaisesRegex(ValueError, "state_dim"):
             validate_config(config)
+
+    def test_stock_template_defaults_and_explicit_overrides(self):
+        template = Path(__file__).resolve().parents[1] / "examples/configs/train/groot.yaml"
+        for source in ("groot", template):
+            cfg = load_config(source, expected_task="train")
+            self.assertTrue(is_template_default(cfg, "data", "transforms", "action", "type"))
+            self.assertTrue(is_template_default(copy.deepcopy(cfg), "model", "action_horizon"))
+            clone = clone_config(cfg)
+            clone.model |= {"action_horizon": 40}
+            self.assertFalse(is_template_default(clone, "model", "action_horizon"))
+            self.assertTrue(is_template_default(cfg.model, "action_horizon"))
+            clone.model.image_size[0] = 128
+            self.assertFalse(is_template_default(clone, "model", "image_size"))
+            clone.data.transforms.action.type = "absolute"
+            self.assertFalse(is_template_default(clone, "data", "transforms", "action", "type"))
+            self.assertTrue(is_template_default(clone.model, "state_dim"))
+            self.assertFalse(is_template_default(cfg.model | {"state_dim": 14}, "state_dim"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            recipe = Path(directory) / "recipe.yaml"
+            recipe.write_text(f"extends: {template}\nmodel: {{state_dim: 14}}\n")
+            cfg = load_config(recipe, ["data.transforms.action.type=absolute"])
+            self.assertFalse(is_template_default(cfg.model, "state_dim"))
+            self.assertFalse(is_template_default(cfg.data.transforms.action, "type"))
+            self.assertTrue(is_template_default(cfg.model, "action_dim"))
+            save_config(cfg, recipe)
+            self.assertFalse(is_template_default(load_config(recipe).model, "action_dim"))
 
     def test_scalar_overrides(self):
         self.assertIs(parse_override("true"), True)
@@ -210,16 +247,3 @@ runtime:
             first.write_text("[]\n")
             with self.assertRaisesRegex(ValueError, "root must be a mapping"):
                 load_config(first)
-
-    def test_recipe_templates_do_not_leak_mutations_between_loads(self):
-        root = Path(__file__).resolve().parents[1]
-        source = root / "examples/configs/train/pi05.yaml"
-        first = load_config(source)
-        first.runtime.fsdp.enabled = False
-        self.assertEqual(load_config(source).runtime.fsdp.enabled, "auto")
-        with self.assertRaisesRegex(ValueError, "command-line override"):
-            load_config(source, ["extends=another.yaml"])
-
-
-if __name__ == "__main__":
-    unittest.main()

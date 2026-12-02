@@ -8,9 +8,9 @@ from typing import Any
 import torch
 
 from dobot_nexus.core.artifacts import ArtifactManager, resume_fingerprint
-from dobot_nexus.core.config import Config
+from dobot_nexus.core.config import clone_config
 from dobot_nexus.core.contracts import TrainOutput, TrainResult
-from dobot_nexus.core.experiment import Experiment
+from dobot_nexus.core.experiment import Experiment, save_run_config
 from dobot_nexus.core.import_utils import build_model
 from dobot_nexus.training.ema import ParameterEMA
 from dobot_nexus.training.resume import (
@@ -31,6 +31,55 @@ def _to_float(value: Any) -> float:
     if isinstance(value, torch.Tensor):
         return float(value.detach().float().cpu())
     return float(value)
+
+
+def _validated_backward_loss(output, previous_presence, ref_tok, runtime):
+    aux = output.aux
+    aux = aux if isinstance(aux, dict) else {}
+    present = "loss_valid_tokens" in aux or "loss_total_tokens" in aux
+    invalid = previous_presence is not None and previous_presence != present
+    valid = None
+    if present:
+        try:
+            counts = [torch.as_tensor(aux[key]).detach() for key in (
+                "loss_valid_tokens", "loss_total_tokens"
+            )]
+            if all(count.numel() == 1 for count in counts):
+                valid, total = (float(count.item()) for count in counts)
+                invalid |= not (math.isfinite(total) and 0 <= valid <= total)
+            else:
+                invalid = True
+        except (KeyError, TypeError, ValueError, RuntimeError, OverflowError):
+            invalid = True
+
+    loss = output.loss
+    if valid is not None and not invalid:
+        loss = loss.float() * (valid / ref_tok)
+    distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
+    if distributed:
+        detached = loss.detach()
+        if hasattr(detached, "full_tensor"):
+            detached = detached.full_tensor()
+        flags = torch.tensor([not present, present, invalid, 0], dtype=torch.int32,
+                             device=runtime.device)
+        flags[3] = ~torch.isfinite(detached).all()
+        torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
+        absent, present, invalid, nonfinite = flags.tolist()
+        invalid = invalid or (absent and present)
+    if invalid:
+        raise ValueError(
+            "loss_valid_tokens and loss_total_tokens must be finite scalars with "
+            "0 <= valid <= total, provided together on every micro-step and rank, "
+            "or omitted everywhere."
+        )
+    if distributed:
+        if nonfinite:
+            raise FloatingPointError(
+                "Non-finite training loss; training stopped before optimizer update."
+            )
+    else:
+        runtime.require_finite(loss, label="training loss")
+    return loss, valid
 
 
 def _loader_length(data_loader) -> int | None:
@@ -150,7 +199,8 @@ class BCTrainer:
         if resume_from:
             # Model validation and DCP restoration must see the same checkpoint if "auto" moves.
             last_checkpoint = resolve_resume_checkpoint(self.experiment.run_dir, resume_from)
-            config = Config(config, train=Config(config.train, resume_from=str(last_checkpoint)))
+            config = clone_config(config)
+            config.train.resume_from = str(last_checkpoint)
         model = build_model(config, mode="train")
         data_loader = model.build_train_dataloader(config)
         seed_dataloader(data_loader, base_seed)
@@ -236,8 +286,6 @@ class BCTrainer:
             iterator = chain(() if first_batch is sentinel else (first_batch,), iterator)
             restore_worker_generator(data_loader, restored_data["generator_states"])
             restore_rng_state(restored["rng_state"])
-            if (write_config := getattr(self.experiment, "write_resolved_config", None)) is not None:
-                write_config(config)
             if self.runtime.is_main_process:
                 self.experiment.logger.info(
                     "Resumed checkpoint=%s step=%d data_epoch=%d batches_in_epoch=%d",
@@ -248,13 +296,26 @@ class BCTrainer:
                 )
         else:
             iterator = self.runtime.iter_dataloader(data_loader, epoch=data_epoch)
+        # Model data preparation may resolve dimensions and asset paths. On resume,
+        # publish those values only after the checkpoint and loader state validate.
+        save_run_config(
+            config, self.experiment.run_dir, runtime=self.runtime,
+            write_config=getattr(self.experiment, "write_resolved_config", None),
+        )
         if resume_from:
             with preserve_rng_state():
                 self.tracker.resume(global_step)
         window_started = time.perf_counter()
         window_step = global_step
         optimizer.zero_grad(set_to_none=True)
+        accum_weighted_loss = 0.0
+        accum_valid_tokens = 0.0
+        accum_ref_tokens = 0.0
+        previous_presence = None
 
+        unwrapped = self.runtime.unwrap_model(model)
+        horizon = max(int(getattr(getattr(unwrapped, "policy_spec", None), "action_horizon", 1)), 1)
+        ref_tok = float(max(int(config.get("data", {}).get("batch_size", 1)), 1) * horizon)
         while global_step < max_steps:
             try:
                 raw_batch = next(iterator)
@@ -267,18 +328,48 @@ class BCTrainer:
                 raw_batch = next(iterator)
             batches_in_epoch += 1
 
+            effective_masked_loss: float | None = None
             with self.runtime.accumulate(model):
-                unwrapped = self.runtime.unwrap_model(model)
                 batch = unwrapped.adapter.encode_train_batch(raw_batch, self.runtime.device)
                 with self.runtime.autocast():
                     output = model(batch)
                 if not isinstance(output, TrainOutput):
                     raise TypeError(f"training_step must return TrainOutput, got {type(output)!r}.")
-                self.runtime.require_finite(output.loss, label="training loss")
-                self.runtime.backward(output.loss)
+                backward_loss, v_cnt = _validated_backward_loss(
+                    output, previous_presence, ref_tok, self.runtime
+                )
+                previous_presence = v_cnt is not None
+                self.runtime.backward(backward_loss)
+                if v_cnt is not None:
+                    accum_weighted_loss += float(output.loss.detach().float().item()) * v_cnt
+                    accum_valid_tokens += v_cnt
+                    accum_ref_tokens += ref_tok
 
                 if not self.runtime.sync_gradients:
                     continue
+                stats = [
+                    accum_weighted_loss, accum_valid_tokens, accum_ref_tokens,
+                ]
+                if (
+                    previous_presence
+                    and torch.distributed.is_available()
+                    and torch.distributed.is_initialized()
+                ):
+                    stats_vec = torch.tensor(stats, device=self.runtime.device, dtype=torch.float64)
+                    torch.distributed.all_reduce(stats_vec, op=torch.distributed.ReduceOp.SUM)
+                    stats = stats_vec.tolist()
+                loss_sum, valid_tokens, ref_tokens = stats
+                accum_weighted_loss = accum_valid_tokens = accum_ref_tokens = 0.0
+                had_token_counts = bool(previous_presence)
+                previous_presence = None
+                if had_token_counts and valid_tokens <= 0.0:
+                    raise ValueError("Accumulation window contained zero valid training tokens.")
+                if valid_tokens > 0.0:
+                    grad_scale = ref_tokens / valid_tokens
+                    for param in model.parameters():
+                        if param.grad is not None:
+                            param.grad.mul_(grad_scale)
+                    effective_masked_loss = loss_sum / valid_tokens
                 grad_norm = self.runtime.clip_grad_norm_(model.parameters(), grad_clip)
                 self.runtime.require_finite(grad_norm, label="gradient norm")
                 optimizer.step()
@@ -291,7 +382,14 @@ class BCTrainer:
                 global_step += 1
 
             last_metrics = {key: _to_float(value) for key, value in output.metrics.items()}
-            last_metrics.setdefault("loss", _to_float(output.loss))
+            if effective_masked_loss is not None:
+                last_metrics["loss"] = effective_masked_loss
+                if "bc_loss" in last_metrics:
+                    last_metrics["bc_loss"] = effective_masked_loss
+                if "flow_loss" in last_metrics:
+                    last_metrics["flow_loss"] = effective_masked_loss
+            else:
+                last_metrics.setdefault("loss", _to_float(output.loss))
             last_metrics["grad_norm"] = _to_float(grad_norm)
             last_metrics["lr"] = float(optimizer.param_groups[0]["lr"])
 

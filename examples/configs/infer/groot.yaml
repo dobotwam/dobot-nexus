@@ -1,0 +1,33 @@
+schema_version: 1
+task: infer
+
+exp:
+  name: groot_infer
+  output_dir: runs
+  seed: 42
+
+model:
+  name: groot
+  target: dobot_nexus.models.groot.modeling_groot:GrootModel
+  # The artifact restores weights, training data mapping, normalization, and tokenizer.
+  artifact: ${env:GROOT_ARTIFACT,runs/groot_bc/checkpoints/latest.txt}
+  checkpoint: null
+  precision: bf16
+  # null restores the trained public dimensions; explicit values must match.
+  state_dim: null
+  action_dim: null
+  action_horizon: null
+
+runtime:
+  device: auto
+  autocast: auto
+
+inference:
+  num_steps: 4
+  execute_steps: 8
+  seed: 42
+  warmup: true
+
+server:
+  host: 127.0.0.1
+  port: 12021

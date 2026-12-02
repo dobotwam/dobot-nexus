@@ -17,14 +17,22 @@ from dobot_nexus.core.config import clone_config, load_config
 from dobot_nexus.core.contracts import TrainOutput
 from dobot_nexus.models.pi05.configuration_pi05 import _torch_dtype
 from dobot_nexus.models.pi05.modeling_pi05 import Pi05Model
+from dobot_nexus.modules.rtc import TrainRTCConfig
 
 from .data_adapter import Pi05RLDataAdapter
 from .features import extract_features, feature_spec, select_token_prefix
 
 
 class Pi05RLTokenModel(Pi05Model):
+    # This provider samples a reference while extracting features in one forward.
+    # InferencePolicy can blend decoded actions, but the sampler has no native RTC modes.
+    rtc_modes = ()
+
     def __init__(self, config, *, mode):
         config = clone_config(config)
+        if mode == "train" and TrainRTCConfig.from_mapping(config.model.get("rtc")).enabled:
+            raise ValueError("RLToken Stage 1 does not support training-time model.rtc.")
+
         if mode == "infer" and config.model.get("artifact"):
             trained = load_config(resolve_artifact(config.model.artifact) / "config_resolved.yaml")
             config.model["rltoken"] = trained.model.rltoken
@@ -61,7 +69,10 @@ class Pi05RLTokenModel(Pi05Model):
         compute_precision = str(config.model.get(
             "precision", config.get("runtime", {}).get("precision", "bf16")
         ))
-        if frozen_precision == "bf16" and _torch_dtype(compute_precision, field="precision") == torch.float32:
+        if (
+            frozen_precision == "bf16"
+            and _torch_dtype(compute_precision, field="precision") == torch.float32
+        ):
             raise ValueError("FP32 compute requires FP32 frozen provider parameters.")
         if config.model.get("inference_parameter_precision", frozen_precision) != frozen_precision:
             raise ValueError(
@@ -87,7 +98,9 @@ class Pi05RLTokenModel(Pi05Model):
         if self.token_only:
             self.core_model.eval().requires_grad_(False)
             # Match an existing BC deployment without quantizing trainable Token parameters.
-            self.core_model.to(dtype=torch.bfloat16 if frozen_precision == "bf16" else torch.float32)
+            self.core_model.to(
+                dtype=torch.bfloat16 if frozen_precision == "bf16" else torch.float32
+            )
             self.pi05_config = replace(self.pi05_config, parameter_precision=frozen_precision)
         if self._stage_state is not None:
             state = self._stage_state
@@ -186,7 +199,9 @@ class Pi05RLTokenModel(Pi05Model):
                 loss = reconstruction_loss(self.token_decoder(latent, prefix, valid), prefix, valid)
                 metrics = {"token_loss": loss.detach()}
                 if not self.training:
-                    metrics.update(latent_diagnostics(self.token_encoder, self.token_decoder, prefix, valid))
+                    metrics.update(
+                        latent_diagnostics(self.token_encoder, self.token_decoder, prefix, valid)
+                    )
             return TrainOutput(loss, metrics, {"token_loss": loss})
         loss_steps, prefix, valid = self.core_model.compute_loss(
             batch["observation"],
