@@ -11,6 +11,8 @@ class TorchPi0Engine(TorchSamplerEngine):
     MODEL_NAME = "Pi0"
 
     def _prepare_step_cache(self, static_inputs, num_steps, *, has_rtc_mask, rtc_clean_time):
+        if "rtc_guided_target" in static_inputs[2]:
+            return None
         if getattr(self.core, "pi05", False) or not hasattr(self.core, "action_in_proj"):
             return None
         posemb_sincos = sys.modules[type(self.core).__module__].posemb_sincos

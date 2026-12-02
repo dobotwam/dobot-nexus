@@ -161,8 +161,8 @@ class Pi05RTCTest(unittest.TestCase):
             ),
         )
 
-        infer = Pi05Model.from_config(config(self.root, "infer"), mode="infer").eval()
-        infer.requires_grad_(False)
+        infer = Pi05Model.from_config(config(self.root, "infer"), mode="infer")
+        self.assertFalse(any(p.requires_grad for p in infer.core_model.parameters()))
         infer.adapter.pipeline.tokenize_prompt = lambda *args, **kwargs: (
             np.ones(16, np.int64),
             np.ones(16, bool),
@@ -183,9 +183,14 @@ class Pi05RTCTest(unittest.TestCase):
                 rtc = RTCGuidanceOptions(
                     mode=mode, prefix_actions=prefix, inference_delay=2, execution_horizon=4
                 )
-                result = infer.predict_action_chunk(
-                    observation, SamplingOptions(seed=7, num_steps=3, rtc=rtc)
-                )
+                engine = infer._get_torch_engine()
+                with patch.object(engine, "sample_actions", wraps=engine.sample_actions) as sample:
+                    result = infer.predict_action_chunk(
+                        observation, SamplingOptions(seed=7, num_steps=3, rtc=rtc)
+                    )
+                if mode == "guided":
+                    self.assertIn("rtc_guided_target", sample.call_args.kwargs)
+                    self.assertTrue(all(p.grad is None for p in infer.core_model.parameters()))
                 self.assertEqual(result.aux["rtc"]["mode"], mode)
                 self.assertEqual(result.actions.shape, (1, 6, 4))
                 self.assertTrue(np.isfinite(result.actions).all())

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
+import inspect
 import threading
 from collections import OrderedDict
 from typing import Any
@@ -93,6 +95,8 @@ class TorchSamplerEngine:
         self.preserve_precision = preserve_precision
         self.max_graphs = max_graphs
         self._compiled = None
+        self._guided_prefix_fn = None
+        self._guided_suffix_fn = None
         self._graphs = OrderedDict()
         self._lock = threading.RLock()
         self.capture_count = 0
@@ -114,10 +118,20 @@ class TorchSamplerEngine:
                 entry.ready.synchronize()
             self._graphs.clear()
             self._compiled = None
+            self._guided_prefix_fn = None
+            self._guided_suffix_fn = None
 
     def _compile_regions(self, options: dict[str, Any]) -> tuple[Any, Any]:
         return tuple(torch.compile(fn, options=options, fullgraph=True, dynamic=False)
                      for fn in (self.core.build_prefix_cache, self.core.run_suffix))
+
+    def _compile_guided_prefix(self, options):
+        build_prefix = self.core.build_prefix_cache
+        if not hasattr(self.core, "llm") or "_llm_fn" not in inspect.signature(build_prefix).parameters:
+            return build_prefix
+        # Keep vision embedding eager for PiGDM numerical parity.
+        llm = torch.compile(self.core.llm, options=options, fullgraph=True, dynamic=False)
+        return functools.partial(build_prefix, _llm_fn=llm)
 
     def _prepare_step_cache(self, static_inputs, num_steps: int, *, has_rtc_mask: bool,
                             rtc_clean_time: float) -> Any:
@@ -130,16 +144,26 @@ class TorchSamplerEngine:
         observation, noise, model_kwargs = inputs
         callbacks = {}
         if self.compile_enabled:
+            options = {
+                "triton.cudagraphs": False,
+                "emulate_precision_casts": self.preserve_precision,
+            }
+            if self.compile_mode == "max-autotune-no-cudagraphs":
+                options.update(max_autotune=True, coordinate_descent_tuning=True)
             if self._compiled is None:
-                options = {
-                    "triton.cudagraphs": False,
-                    # Preserve the BF16/FP16 rounding between fused operators.
-                    "emulate_precision_casts": self.preserve_precision,
-                }
-                if self.compile_mode == "max-autotune-no-cudagraphs":
-                    options.update(max_autotune=True, coordinate_descent_tuning=True)
                 self._compiled = self._compile_regions(options)
             callbacks = dict(zip(("_prefix_fn", "_suffix_fn"), self._compiled, strict=True))
+            if "rtc_guided_target" in model_kwargs:
+                if self.compile_mode not in {"legacy", "openpi"}:
+                    if self._guided_prefix_fn is None:
+                        self._guided_prefix_fn = self._compile_guided_prefix(options)
+                    callbacks["_prefix_fn"] = self._guided_prefix_fn
+                if self._guided_suffix_fn is None:
+                    # The native suffix has autograd formulas for the input VJP.
+                    self._guided_suffix_fn = torch.compile(
+                        self.core.run_suffix, options=options, fullgraph=True, dynamic=False,
+                    )
+                callbacks["_suffix_fn"] = self._guided_suffix_fn
         rtc_mask = model_kwargs.get("rtc_prefix_mask")
         if step_cache is not None:
             callbacks["_suffix_fn"] = self._wrap_suffix_with_cache(
@@ -152,9 +176,18 @@ class TorchSamplerEngine:
         return self.core.sample_actions(observation, noise=noise, num_steps=num_steps,
                                         **(model_kwargs | callbacks))
 
-    @torch.inference_mode()
     def sample_actions(self, observation, *, num_steps=10, noise=None, rng=None,
                        inference_delay=0, rtc_clean_time=0.0, **model_kwargs):
+        guided = "rtc_guided_target" in model_kwargs
+        with torch.inference_mode(not guided), torch.no_grad():
+            return self._sample_actions(
+                observation, num_steps=num_steps, noise=noise, rng=rng,
+                inference_delay=inference_delay, rtc_clean_time=rtc_clean_time,
+                guided=guided, model_kwargs=model_kwargs,
+            )
+
+    def _sample_actions(self, observation, *, num_steps, noise, rng, inference_delay,
+                        rtc_clean_time, guided, model_kwargs):
         if num_steps <= 0:
             raise ValueError("SamplingOptions.num_steps must be positive.")
         horizon = int(getattr(self.core, "action_horizon", 0)) or int(
@@ -163,7 +196,7 @@ class TorchSamplerEngine:
         prefix = model_kwargs.get("prefix_actions")
         eff_delay = 0 if prefix is None else min(max(int(inference_delay), 0),
                                                   prefix.shape[1], horizon)
-        if not self.compile_enabled and not self.cuda_graph_enabled:
+        if not guided and not self.compile_enabled and not self.cuda_graph_enabled:
             extra = (dict(inference_delay=eff_delay, rtc_clean_time=rtc_clean_time)
                      if eff_delay else {})
             return self.core.sample_actions(
@@ -171,6 +204,8 @@ class TorchSamplerEngine:
             )
         if self.core.training:
             raise RuntimeError(f"{self.MODEL_NAME} inference acceleration requires model.eval().")
+        if guided and any(p.requires_grad for p in self.core.parameters()):
+            raise RuntimeError("Guided sampler requires frozen inference parameters.")
         device = observation.state.device
         if self.cuda_graph_enabled and device.type != "cuda":
             raise ValueError(f"{self.MODEL_NAME} runtime.cuda_graph requires a CUDA device.")
@@ -193,7 +228,10 @@ class TorchSamplerEngine:
                 model_kwargs.pop("rtc_prefix_mask", None)
             inputs = (observation, noise, model_kwargs)
             if not self.cuda_graph_enabled:
-                return self._sample(inputs, num_steps, rtc_clean_time=rtc_clean_time)
+                cache = (self._prepare_step_cache(inputs, num_steps, has_rtc_mask=False,
+                                                  rtc_clean_time=rtc_clean_time)
+                         if guided else None)
+                return self._sample(inputs, num_steps, step_cache=cache, rtc_clean_time=rtc_clean_time)
             if any(tensor.device != device for tensor in _tensor_leaves(inputs)):
                 raise ValueError(f"All graph inputs must share the {self.MODEL_NAME} CUDA device.")
             key = self._graph_key(inputs, num_steps, rtc_clean_time)

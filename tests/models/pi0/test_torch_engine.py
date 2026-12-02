@@ -19,6 +19,12 @@ class TorchPi0EngineTest(unittest.TestCase):
                                    action_horizon=4, max_token_len=4)
             return cfg.create().eval(), cfg.fake_obs(), torch.randn_like(cfg.fake_act())
 
+    def test_guided_requires_frozen_parameters(self):
+        core, obs, noise = self.core_inputs()
+        engine = TorchPi0Engine(core)
+        with self.assertRaisesRegex(RuntimeError, "requires frozen inference parameters"):
+            engine.sample_actions(obs, noise=noise, rtc_guided_target=noise)
+
     @torch.inference_mode()
     def test_step_cache_parity(self):
         core, obs, noise = self.core_inputs(1024)

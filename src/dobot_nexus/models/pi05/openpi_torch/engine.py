@@ -66,8 +66,8 @@ class TorchPi05Engine(TorchSamplerEngine):
         ops = self._legacy_ops() if self.compile_mode == "legacy" else self._openpi_ops()
         prefix = functools.partial(self.core.build_prefix_cache, inference_ops=ops)
         suffix = functools.partial(self.core.run_suffix, inference_ops=ops)
-        options.update(max_autotune=False)
-        return prefix, torch.compile(suffix, options=options, fullgraph=True, dynamic=False)
+        native_options = {**options, "max_autotune": False}
+        return prefix, torch.compile(suffix, options=native_options, fullgraph=True, dynamic=False)
 
     def _prepare_step_cache(self, static_inputs, num_steps, *, has_rtc_mask, rtc_clean_time):
         if not getattr(self.core, "pi05", False):

@@ -20,12 +20,12 @@ from dobot_nexus.models.pi0.data_adapter_pi0 import Pi0DataAdapter
 from dobot_nexus.models.pi0.engine import TorchPi0Engine
 from dobot_nexus.models.pi0.training import load_core_checkpoint, load_core_source
 from dobot_nexus.modules.rtc import (
-    guided_denoise_step,
     masked_rtc_loss,
     restore_artifact_rtc_config,
     rtc_training_metrics,
     sample_inference_delays,
 )
+from dobot_nexus.modules.rtc.guidance import prepare_guided_schedule
 from dobot_nexus.modules.rtc.blending import apply_rtc_blend
 
 _LOGGER = logging.getLogger(__name__)
@@ -93,6 +93,8 @@ class Pi0Model(BaseVLAModule):
         self.adapter = self._build_adapter(self.core_source.Observation)
 
         if mode == "infer":
+            self.core_model.requires_grad_(False)
+            self.core_model.eval()
             self._ensure_torch_engine()
 
     def _ensure_torch_engine(self):
@@ -132,7 +134,7 @@ class Pi0Model(BaseVLAModule):
             return False, False
         params = inspect.signature(sample_fn).parameters
         supports_prefix = "prefix_actions" in params and "inference_delay" in params
-        supports_guided = "_step_fn" in params
+        supports_guided = "rtc_guided_target" in params
         return supports_prefix, supports_guided
 
     @property
@@ -322,27 +324,23 @@ class Pi0Model(BaseVLAModule):
                 )
                 eff_delay = min(int(rtc.inference_delay), exec_horizon)
 
-                def _guided_step(x_t, t_val, denoiser_fn):
-                    return guided_denoise_step(
-                        x_t,
-                        time=t_val,
-                        prefix_actions=prefix_tensor[:, :valid_len],
-                        inference_delay=eff_delay,
-                        execution_horizon=exec_horizon,
-                        denoiser_fn=denoiser_fn,
-                        valid_action_dim=self.pi0_config.action_dim,
-                        schedule=rtc.prefix_schedule,
-                        max_guidance_weight=rtc.max_guidance_weight,
-                    )
-
-                sample_kwargs["_step_fn"] = _guided_step
+                target, weights, betas = prepare_guided_schedule(
+                    prefix_tensor[:, :valid_len], batch_size=observation.batch_size,
+                    action_horizon=self.pi0_config.action_horizon,
+                    total_dim=self.pi0_config.model_action_dim, num_steps=num_steps,
+                    inference_delay=eff_delay, execution_horizon=exec_horizon,
+                    valid_action_dim=self.pi0_config.action_dim,
+                    schedule=rtc.prefix_schedule, max_guidance_weight=rtc.max_guidance_weight,
+                )
                 with torch.autocast(
                     device_type=parameter.device.type,
                     dtype=compute_dtype,
                     enabled=autocast_enabled,
                 ):
-                    actions = self.core_model.sample_actions(
-                        encoded.observation, **sample_kwargs, **model_kwargs
+                    actions = self._ensure_torch_engine().sample_actions(
+                        encoded.observation,
+                        rtc_guided_target=target, rtc_guided_weights=weights, rtc_guided_betas=betas,
+                        **sample_kwargs, **model_kwargs,
                     )
             rtc_aux = {
                 "mode": "guided",

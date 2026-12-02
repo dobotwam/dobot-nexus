@@ -499,6 +499,9 @@ class Pi0(model.BaseModel):
         inference_delay: int = 0,
         rtc_clean_time: float = 0.0,
         rtc_prefix_mask: torch.Tensor | None = None,
+        rtc_guided_target: torch.Tensor | None = None,
+        rtc_guided_weights: torch.Tensor | None = None,
+        rtc_guided_betas: torch.Tensor | None = None,
         _prefix_fn=None,
         _suffix_fn=None,
         _step_fn=None,
@@ -550,6 +553,18 @@ class Pi0(model.BaseModel):
                 memory_kwargs["cached_state_token"] = self.state_proj(
                     observation.state.to(self.embed_dtype))[:, None, :]
 
+        if rtc_guided_target is not None:
+            from dobot_nexus.modules.rtc.guidance import guided_vjp_velocity
+
+            kv_cache = tuple((k.detach(), v.detach()) for k, v in kv_cache)
+            betas = iter(rtc_guided_betas.unbind())
+
+            def _step_fn(x_t, time, denoiser_fn):
+                return guided_vjp_velocity(
+                    x_t, time=time, denoiser_fn=denoiser_fn, target=rtc_guided_target,
+                    weights=rtc_guided_weights, beta=next(betas),
+                )
+
         use_mask_tensor = (
             rtc_prefix_mask is not None and prefix_actions is not None and _step_fn is None
         )
@@ -594,7 +609,8 @@ class Pi0(model.BaseModel):
                     )
                     return self.velocity_from_suffix(out_act)
 
-                v_t = _step_fn(x_t, t, _denoise)
+                step_time = t_tensor[0] if rtc_guided_target is not None else t
+                v_t = _step_fn(x_t, step_time, _denoise)
             else:
                 suffix_out_act = suffix_fn(
                     observation, x_t, t_tensor, kv_cache, prefix_mask, **memory_kwargs
@@ -609,7 +625,7 @@ class Pi0(model.BaseModel):
                     [prefix_slice.to(dtype=x_next.dtype), x_next[:, eff_delay:]], dim=1
                 )
             else:
-                x_t = x_next
+                x_t = x_next.detach() if rtc_guided_target is not None else x_next
             t = t + dt
 
         return x_t
