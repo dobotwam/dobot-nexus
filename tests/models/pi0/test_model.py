@@ -292,6 +292,28 @@ class Pi0DirectCoreTest(unittest.TestCase):
         self.assertEqual(pipeline.tokenizer_path.name, "pi0_tokenizer.model")
         self.assertGreater(pipeline.tokenizer_path.stat().st_size, 1_000_000)
 
+    def test_training_checks_fsdp_parameter_dtype_when_enabled(self):
+        config = _wrap({
+            "model": {"checkpoint": "unused", "state_dim": 2, "action_dim": 2,
+                      "action_horizon": 2, "precision": "fp32"},
+            "runtime": {"precision": "fp32", "launcher": "auto",
+                        "fsdp": {"enabled": True, "param_dtype": "bf16"}},
+        })
+        with self.assertRaisesRegex(ValueError, r"runtime\.fsdp\.param_dtype.*model\.precision"):
+            Pi0Config.from_config(config, mode="train")
+        config.runtime.fsdp.enabled = False
+        self.assertEqual(Pi0Config.from_config(config, mode="train").torch_dtype, torch.float32)
+        config.runtime.fsdp = {"enabled": "auto"}
+        with mock.patch.dict(os.environ, WORLD_SIZE="1"):
+            self.assertEqual(Pi0Config.from_config(config, mode="train").torch_dtype, torch.float32)
+        with mock.patch.dict(os.environ, WORLD_SIZE="2"), self.assertRaisesRegex(
+            ValueError, r"runtime\.fsdp\.param_dtype"
+        ):
+            Pi0Config.from_config(config, mode="train")
+        config.runtime.fsdp = {"enabled": True, "param_dtype": "bf16"}
+        config.model.precision = config.runtime.precision = "bf16"
+        self.assertEqual(Pi0Config.from_config(config, mode="train").torch_dtype, torch.bfloat16)
+
     def test_config_rejects_invalid_precision_and_camera_mapping(self) -> None:
         config = _wrap(
             {

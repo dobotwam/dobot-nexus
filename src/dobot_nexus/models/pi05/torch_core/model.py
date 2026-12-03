@@ -186,12 +186,10 @@ def _tensor_to_dtype(t: torch.Tensor | None, dtype: torch.dtype) -> torch.Tensor
 
 
 def _observation_to_dtype(obs: Observation, dtype: torch.dtype) -> Observation:
-    """Cast all float tensors in an Observation to the target dtype.
+    """Align observation compute inputs while keeping FP32 images for the SigLIP stem.
 
-    Used to ensure inputs match FSDP2 MixedPrecisionPolicy parameter dtype,
-    since cast_forward_inputs cannot reach tensors nested inside dataclasses.
-
-    Images are kept in float32 — SigLIPViT runs stem in float32 internally (matching JAX).
+    Our FSDP2 policy disables cast_forward_inputs to preserve FP32 supervision,
+    images and positions across module boundaries. The model casts inputs here.
     """
     return Observation(
         images=obs.images,  # Leave images in float32 for SigLIPViT stem

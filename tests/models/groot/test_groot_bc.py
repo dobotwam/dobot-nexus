@@ -57,6 +57,17 @@ class GrootBCTest(unittest.TestCase):
         core = stub_core(Gr00tN1d7CoreConfig.from_dict(self.cfg.model))
         return GrootModel(self.cfg, mode="train", core_model=core, processor=StubProcessor())
 
+    def test_auto_fsdp_defaults_to_bf16_only_when_enabled(self):
+        self.cfg.model.precision = self.cfg.runtime.precision = "fp32"
+        self.cfg.runtime.launcher = "auto"
+        self.cfg.runtime.fsdp = {"enabled": "auto"}
+        with patch.dict(os.environ, WORLD_SIZE="1"):
+            self.assertEqual(GrootConfig.from_config(self.cfg, mode="train").torch_dtype, torch.float32)
+        with patch.dict(os.environ, WORLD_SIZE="2"), self.assertRaisesRegex(
+            ValueError, r"runtime\.fsdp\.param_dtype.*model\.precision"
+        ):
+            GrootConfig.from_config(self.cfg, mode="train")
+
     def test_training_rtc_rejected(self):
         self.cfg.model["rtc"] = {"enabled": True}
         with self.assertRaisesRegex(ValueError, "GR00T does not support training-time model.rtc"):

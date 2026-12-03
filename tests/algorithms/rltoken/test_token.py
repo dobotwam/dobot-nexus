@@ -5,6 +5,7 @@ import unittest
 import torch
 
 from dobot_nexus.algorithms.rltoken.token import (
+    BottleneckEncoder,
     TokenConfig,
     TokenDecoder,
     TokenEncoder,
@@ -69,6 +70,18 @@ class TokenTest(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             TokenConfig(6, width=7, heads=2)
+
+    def test_bottleneck_aligns_float_prefix_to_bfloat16_weights(self):
+        config = TokenConfig(8, width=8, heads=2, max_tokens=4, mode="bottleneck")
+        encoder = BottleneckEncoder(config).to(torch.bfloat16)
+        prefix = torch.randn(1, 4, 8, requires_grad=True)
+        original = prefix.detach().clone()
+        latent = encoder(prefix, torch.tensor([[True, True, False, False]]))
+        self.assertEqual(latent.dtype, torch.bfloat16)
+        latent.float().sum().backward()
+        self.assertTrue(torch.isfinite(encoder.token.grad).all())
+        self.assertIsNone(prefix.grad)
+        torch.testing.assert_close(prefix, original, rtol=0, atol=0)
 
     def test_bottleneck_does_not_read_teacher(self):
         from dobot_nexus.algorithms.rltoken.token import TokenConfig, build_token_modules

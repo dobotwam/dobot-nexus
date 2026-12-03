@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from dobot_nexus.core.config import resolve_autocast
+from dobot_nexus.core.config import resolve_autocast, resolve_training_runtime
 from dobot_nexus.modules.rtc import TrainRTCConfig, restore_artifact_rtc_config
 
 TRAINING_RECIPE = "openpi_augmax041_fp32_v1"
@@ -258,6 +258,18 @@ class Pi05Config:
                     f"compute dtype during training, got {compute_precision!r} and "
                     f"{runtime_precision!r}."
                 )
+            fsdp = config.get("runtime", {}).get("fsdp", {})
+            enabled = fsdp.get("enabled", False)
+            if enabled == "auto":
+                enabled = resolve_training_runtime(config).fsdp.enabled
+            if enabled is True:
+                param_precision = str(fsdp.get("param_dtype", "bf16"))
+                param_dtype = _torch_dtype(param_precision, field="runtime.fsdp.param_dtype")
+                if param_dtype != result.torch_dtype:
+                    raise ValueError(
+                        "runtime.fsdp.param_dtype and model.precision must match during training, "
+                        f"got {param_precision!r} and {compute_precision!r}."
+                    )
         return result
 
     @property
