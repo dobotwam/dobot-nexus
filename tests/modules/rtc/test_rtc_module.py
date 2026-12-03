@@ -126,6 +126,29 @@ class RTCTrainingTest(unittest.TestCase):
 
 
 class RTCGuidanceTest(unittest.TestCase):
+    def test_prepared_schedule_matches_eager_vjp(self):
+        from dobot_nexus.modules.rtc.guidance import guided_vjp_velocity, prepare_guided_schedule
+
+        with torch.inference_mode():
+            x = torch.randn(2, 7, 5)
+            prefix = torch.randn(4, 3)
+            for schedule in ("zeros", "ones", "linear", "exp"):
+                kwargs = dict(inference_delay=1, execution_horizon=6, valid_action_dim=2,
+                              schedule=schedule, max_guidance_weight=4.5)
+                target, weights, betas = prepare_guided_schedule(
+                    prefix, batch_size=2, action_horizon=7, total_dim=5, num_steps=4, **kwargs,
+                )
+                self.assertEqual(target.shape, x.shape)
+                self.assertEqual(weights.shape, (1, 7, 5))
+                for step, beta in enumerate(betas):
+                    time = 1 - step / 4
+                    actual = guided_vjp_velocity(x, time=time, denoiser_fn=torch.sin,
+                                                 target=target, weights=weights, beta=beta)
+                    expected = guided_denoise_step(x, time=time, denoiser_fn=torch.sin,
+                                                   prefix_actions=prefix, **kwargs)
+                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                    self.assertFalse(actual.requires_grad)
+
     def test_weight_schedules(self):
         for schedule in ("exp", "linear", "ones", "zeros"):
             weights = get_prefix_weights(3, 8, 12, schedule=schedule)

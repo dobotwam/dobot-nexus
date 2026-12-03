@@ -439,7 +439,7 @@ class GrootConfig(Gr00tN1d7CoreConfig):
             enabled = fsdp.get("enabled", False)
             if enabled == "auto":
                 enabled = resolve_training_runtime(config).fsdp.enabled
-            if enabled is True and _dtype(fsdp.get("param_dtype", precision)) != result.torch_dtype:
+            if enabled is True and _dtype(fsdp.get("param_dtype", "bf16")) != result.torch_dtype:
                 raise ValueError("runtime.fsdp.param_dtype and model.precision must match")
         return result
 

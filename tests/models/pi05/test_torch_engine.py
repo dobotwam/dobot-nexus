@@ -70,6 +70,32 @@ class TorchEngineTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             _signature(object())
 
+    def test_guided_graph_key_ignores_schedule_values(self):
+        from dobot_nexus.modules.rtc.guidance import prepare_guided_schedule
+
+        engine = TorchPi05Engine(self.core)
+        noise = torch.zeros(1, 2, 3)
+
+        def graph_key(kwargs):
+            return engine._graph_key((self.observation, noise, kwargs), 3, 0.0)
+
+        keys = set()
+        for delay, horizon, schedule, dim, cap in (
+            (0, 1, "exp", 1, 1.0), (1, 2, "linear", 2, 3.0), (2, 2, "ones", 3, 10.0),
+        ):
+            target, weights, betas = prepare_guided_schedule(
+                torch.rand(1, horizon, dim), batch_size=1, action_horizon=2, total_dim=3,
+                inference_delay=delay, execution_horizon=horizon, num_steps=3,
+                valid_action_dim=dim, schedule=schedule, max_guidance_weight=cap,
+            )
+            keys.add(graph_key(dict(rtc_guided_target=target, rtc_guided_weights=weights,
+                                    rtc_guided_betas=betas)))
+        self.assertEqual(len(keys), 1)
+        self.assertNotIn(graph_key({}), keys)
+        self.assertNotIn(graph_key(dict(prefix_actions=noise,
+                                        rtc_prefix_mask=torch.ones(1, 2, dtype=torch.bool))), keys)
+        self.assertEqual(engine.max_graphs, 2)
+
     def test_eager_preserves_rng_and_model_kwargs(self):
         engine = TorchPi05Engine(self.core)
         actual = engine.sample_actions(self.observation, num_steps=2, memory=torch.ones(1),
@@ -78,6 +104,37 @@ class TorchEngineTest(unittest.TestCase):
             rng=torch.Generator().manual_seed(42))
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         self.assertFalse(actual.requires_grad)
+
+    def test_guided_compiles_only_llm_in_prefix(self):
+        received = []
+
+        class Core(TinyCore):
+            llm = torch.nn.Identity()
+
+            def build_prefix_cache(self, observation, *, _llm_fn=None):
+                received.append(_llm_fn)
+                return (self.llm if _llm_fn is None else _llm_fn)(observation.state)
+
+            def sample_actions(self, observation, *, _prefix_fn, **kwargs):
+                return _prefix_fn(observation)
+
+        core = Core().eval().requires_grad_(False)
+        engine = TorchPi05Engine(core, compile=True)
+        compiled = {}
+
+        def compile_region(fn, **kwargs):
+            compiled[fn] = mock.Mock(wraps=fn)
+            return compiled[fn]
+
+        with mock.patch("torch.compile", side_effect=compile_region):
+            for kwargs in ({"rtc_guided_target": torch.zeros(1, 2, 3)},) * 2 + ({},):
+                engine.sample_actions(self.observation, num_steps=1, **kwargs)
+
+        self.assertEqual(received, [compiled[core.llm], compiled[core.llm], None])
+        self.assertEqual(compiled[core.llm].call_count, 2)
+        compiled[core.build_prefix_cache].assert_called_once_with(self.observation)
+        engine.clear()
+        self.assertIsNone(engine._guided_prefix_fn)
 
     def test_compile_captures_regions_and_refreshes_inputs(self):
         # Exercise Dynamo/fullgraph on CPU without compiling GPU kernels in CI.

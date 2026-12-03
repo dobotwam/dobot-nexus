@@ -11,6 +11,28 @@
   入口：[Pi0 pipeline](src/dobot_nexus/models/pi0/data/pipeline.py)、
   [Pi0.5 pipeline](src/dobot_nexus/models/pi05/data/pipeline.py)。
 
+- [ ] **ARTIFACT-EXPORT-DTYPE：支持 Artifact 部署权重可选 BF16 导出与冗余 tied 权重去重**
+
+  当前训练期保持 FP32 主参数（对齐官方 GR00T 微调、LeRobot 默认与 RLinf Pi0.5 策略），
+  `deployment/pytorch/full_weights.pt` 原样保存 FP32 主权重（GR00T-N1.7 约 13.82 GB，
+  Pi0.5 约 12.8 GB），适合接续二次微调，但纯推理部署与归档体积偏大。同时在 GR00T-N1.7
+  中，未参与前向的 tied `backbone.model.lm_head.weight` 在导出时被物化为独立副本
+  （FP32 占约 1.25 GB，BF16 占约 0.62 GB）。
+
+  目标：保留默认 `fp32` 导出（保障 BC → Memory/RECAP 等无损续训），增加可选的纯部署
+  `bf16` 导出开关（或离线瘦身导出命令，将 3B 权重降至 ~6.9 GB）；对 GR00T 等带
+  `tie_word_embeddings=true` 的模型支持导出时省略冗余 `lm_head` 并在加载端自动回绑
+  `embed_tokens.weight`（可进一步降至 ~6.29 GB），同时兼容历史 Artifact 与上游权重。
+
+  验收：`manifest.yaml` 显式记录部署权重 dtype 与瘦身标记；BF16 导出产物离线推理与
+  仿真闭环和 FP32 基线对齐；从 BF16 部署权重再次启动训练时具备明确语义校验或显式提示，
+  不静默混淆 FP32 主权重契约；覆盖 CPU 往返单测与端侧体积审计。
+
+  入口：[Artifact 管理](src/dobot_nexus/core/artifacts.py)、
+  [GR00T 模型与权重加载](src/dobot_nexus/models/groot/modeling_groot.py)、
+  [GR00T checkpoint](src/dobot_nexus/models/groot/training/checkpoint.py)、
+  [Pi0.5 模型](src/dobot_nexus/models/pi05/modeling_pi05.py)。
+
 ## RLToken 架构收尾
 
 当前已实现 Stage 1 Token/VLA 联合训练、冻结特征与动作 codec、Stage 2 Actor/双 Q、

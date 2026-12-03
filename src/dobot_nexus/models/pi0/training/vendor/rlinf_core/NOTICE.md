@@ -14,3 +14,9 @@ approximation for the frozen history encoder. Shared dtype conversion lives in a
 separate module so the frozen encoder can import SigLIP eagerly. The loader,
 memory operators, checkpoint and data adapters, training loop, and deployment
 integration are maintained by Dobot Nexus.
+
+Dobot Nexus adds optional `_prefix_fn`/`_suffix_fn` callbacks and tensor-valued
+`rtc_prefix_mask` for graph replay. The sampler caches per-request suffix invariants.
+As in Pi0.5, the prefix mask is zero-initialized on the token device and attention
+masking passes a scalar fill value to `torch.where`, avoiding host-to-device copies
+during CUDA Graph capture.

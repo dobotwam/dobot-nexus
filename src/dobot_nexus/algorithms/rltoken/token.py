@@ -151,7 +151,7 @@ class BottleneckEncoder(nn.Module):
 
     def forward(self, prefix, valid):
         _validate_prefix(prefix, valid, self.config)
-        prefix = torch.where(valid[..., None], prefix.detach(), 0)
+        prefix = torch.where(valid[..., None], prefix.detach(), 0).to(self.token.dtype)
         inputs = torch.cat((prefix, self.token.expand(prefix.shape[0], -1, -1)), 1)
         inputs = inputs + self.position[:, :inputs.shape[1]]
         padding = torch.cat((~valid, torch.zeros_like(valid[:, :1])), 1)

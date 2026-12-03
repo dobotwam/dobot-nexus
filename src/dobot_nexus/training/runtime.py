@@ -226,10 +226,17 @@ def _build_fsdp2_plugin(fsdp_cfg, plugin_class, common_kwargs):
     # FSDP2 leaves buffers in their model dtype. prepare() checks the requested
     # buffer_dtype instead of pretending MixedPrecisionPolicy casts them.
     _torch_dtype(fsdp_cfg.get("buffer_dtype", "fp32"), field="fsdp.buffer_dtype")
+    cast_forward_inputs = fsdp_cfg.get("cast_forward_inputs", False)
+    if not isinstance(cast_forward_inputs, bool):
+        raise ValueError("runtime.fsdp.cast_forward_inputs must be a boolean for FSDP2.")
+    # By default, root and child hooks leave FP32 inputs (including dataclass
+    # fields) to the model. Casting here can round actions, images, and distinct
+    # 3D positions just above 512 to the same BF16 values before model code runs.
     policy = MixedPrecisionPolicy(
         param_dtype=_torch_dtype(fsdp_cfg.get("param_dtype", "bf16"), field="fsdp.param_dtype"),
         reduce_dtype=_torch_dtype(fsdp_cfg.get("reduce_dtype", "fp32"), field="fsdp.reduce_dtype"),
         output_dtype=None,
+        cast_forward_inputs=cast_forward_inputs,
     )
     return plugin_class(
         fsdp_version=2,

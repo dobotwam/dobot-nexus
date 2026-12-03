@@ -57,7 +57,7 @@
 
 - 🍎 **多模型 VLA 生态**：原生 PyTorch 支持 **Pi0.5**（独立配置公开状态/动作维度，如 [34 维 KBD 抓取配方](examples/recipes/pi05_kbd_pick_0916_full34.yaml)）、**Pi0**（`1–32D`）与 **GR00T-N1.7**（`1–132D` 多本体投影器 + Qwen3-VL 层截断适配），基于零注册表的 YAML `model.target`（`BaseVLAModule` + `BaseDataAdapter`）支持任意仓内/仓外模型平滑接入。
 - 🍊 **全谱系后训练与在线 RL 算法栈**：统一支持流匹配 **BC**、**FrameSample 长时序记忆**（冻结 SigLIP 特征库 + 零初始化历史调制）与**离线 RL（`RECAP / ACP`）**，并原生内置 **Pi0.5 `RLToken`**（第一阶段瓶颈 Token 重建 + 第二阶段 `rlt_td3_residual_v1` 离线特征缓存预热与三角色 `Env`–`Rollout`–`Learner` 在线 RL，基于解耦 `runtime/local` 与按需加载的 `runtime/ray` RLinf 后端，并通过 **`O(1)` `_IndexedRing` 环形回放池**与单遍 `residual_batch()` 拼批大幅提速）。
-- ⚡ **训推一体化 RTC 与低时延推理加速**：模型无关的 `modules/rtc/` 同时提供**训练期动作前缀条件化（TTAC）**、**$\Pi\text{GDM}$ 伪逆引导去噪**、通用动作块软掩码融合、带 P95 时延自适应估计的后台异步预取会话 **`AsyncPolicySession`**，以及跨动态延迟复用的有界 **CUDA Graph** 重放（`TorchPi05Engine`、`FrozenVisionEngine`）。
+- ⚡ **训推一体化 RTC 与低时延推理加速**：模型无关的 `modules/rtc/` 同时提供**训练期动作前缀条件化（TTAC）**、**$\Pi\text{GDM}$ 伪逆引导去噪**、通用动作块软掩码融合、带 P95 时延自适应估计的后台异步预取会话 **`AsyncPolicySession`**，以及跨动态延迟复用的有界 **CUDA Graph** 重放（`TorchPi05Engine`、`TorchPi0Engine`、`FrozenVisionEngine`）。
 - 🥥 **分布式训练与权重生命周期优化**：多卡默认启用 **PyTorch FSDP2**（兼容 `local`、`DDP`、`FSDP1` 及 `runtime/ray` 三角色物理卡放置），严格执行 **BF16 计算 + FP32 主参数**精度契约；通过 **Schema v2 `deployment/` 与 `resume/` 分离**（`resume_limit` 裁剪）、**`SHA-256` 密封 `rltoken/features` 剔除训练期 `token_decoder.*`（每份部署产物瘦身 `-453 MB`）配合 POSIX 硬链接零拷贝复用与指针优先的 `keep_last_checkpoints` / `keep_last_deployments` 安全轮转**，以及 CPU `meta` 张量按需物化加载，兼顾显存与磁盘效率。
 - 🍓 **100% 自包含离线部署产物**：Schema v2 Artifact 统一打包部署权重、解析快照、归一化统计量、分词器/处理器及冻结视觉/RL 特征包，内置 `manifest.yaml` 一致性防呆校验，脱离训练环境即可离线启动。
 - 🤖 **生产级真机运行时与安全边界**：内置 **Dobot 双臂 14D**（支持 `Pi05Model`、`Pi05ReCapModel`、`RLTokenPolicy` 与 `Pi05MemoryModel`）、**ATOM D 18D**（PC2 单机双臂叠衣闭环）与 **ATOM W 0759 18D** 真机部署链路；全栈默认回环绑定、非回环强制 Token 鉴权、`weights_only=True` 安全反序列化及 `msgpack` + HMAC-SHA256 Robot TCP v2 通信协议（[`SECURITY.md`](SECURITY.md)）。
@@ -68,7 +68,7 @@
 ## 🎉 新闻
 
 - 🔥 **2026.12.01**：**原生 GR00T-N1.7 全栈适配（`BC` / `Memory` / `RECAP`）**正式合入 `dev`！支持 Qwen3-VL 层截断、多本体投影器（`1–132D`）、零初始化 FrameSample DiT 历史调制与单次历史 KV 缓存、单次图像编码双路 RECAP 条件路由、CPU `meta` 张量按需权重物化（共享词表去重与分片 `safetensors` 流式读取），以及 Blackwell B300（`sm_103`，`head_dim=72`）cuDNN SDPA 自动探测回退。详见 [GR00T 训推指南](docs/groot.md) 与 [配置模板](examples/configs/train/groot.yaml)。
-- 🔥 **2026.12.01**：**VLA 通用实时动作分块（`RTC`）训推框架**正式合入 `dev`！新增 `modules/rtc/`，支持训练期动作条件化（**TTAC**，含全局有效 token 梯度等权缩放）、推理期 **$\Pi\text{GDM}$ 伪逆引导去噪**、通用动作软融合、带 P95 延迟自适应估计的后台重叠推理 **`AsyncPolicySession`**，以及 `Pi0.5` 动态延迟单图复用 **CUDA Graph**。详见 [VLA RTC 指南](docs/rtc.md)。
+- 🔥 **2026.12.01**：**VLA 通用实时动作分块（`RTC`）训推框架与双模型 CUDA Graph 加速**正式合入 `dev`！新增 `modules/rtc/` 与共享 `TorchSamplerEngine`，支持训练期动作条件化（**TTAC**，含全局有效 token 梯度等权缩放）、推理期 **$\Pi\text{GDM}$ 伪逆引导去噪**、通用动作软融合、带 P95 延迟自适应估计的后台重叠推理 **`AsyncPolicySession`**，以及 `Pi0.5` 与 `Pi0` 动态延迟单图复用 **CUDA Graph**。详见 [VLA RTC 指南](docs/rtc.md)。
 - 🔥 **2026.11.30**：**Pi0.5 `RLToken` 残差/在线强化学习、解耦 `runtime/ray` 后端、Replay 性能优化与硬链接权重轮转**正式合入 `dev`！
   - **多阶段残差与在线 RL**：打通第一阶段瓶颈 Token 联合重建（`Pi05RLTokenModel`）、第二阶段 `rlt_td3_residual_v1`（Pre-clip 有界残差 Actor、双 Q Critic、已知成功行为锚定、离线特征缓存与联合预热、三角色 `Env`–`Rollout`–`Learner` 在线闭环与向量化仿真），以及组合策略 `RLTokenPolicy` 在离线 CLI、HTTP 与双臂 14D OpenPI WebSocket 上的无缝部署。
   - **Runtime 解耦与 Replay 性能优化**：将在线执行层下沉至 `runtime/`（`local/` 进程内后端 + 按需延迟加载的 `ray/` RLinf 后端，持久化与权重应用双通道 ACK 隔离）；回放池升级为 **`O(1)` 索引环形视图（`_IndexedRing`）**（支持 `uniform` 与 `demo_joint_50`）、只读视图采样、单遍 `residual_batch()` 拼批，并强化 LeRobot v2.1 Parquet 回合行边界校验。
@@ -118,8 +118,8 @@
 | **Pi0.5** (`BC` / `RECAP`) | [✅](examples/configs/infer/pi05.yaml) | ✅ | ✅ (`OpenPI`) | ✅（`TorchPi05Engine` 动态延迟单图重放） | [✅](examples/configs/infer/pi05_rtc.yaml) | ✅（含 `AsyncPolicySession`） |
 | **Pi0.5-RLToken** (`RLTokenPolicy`) | [✅](examples/configs/infer/pi05_rltoken.yaml) | ✅ | ✅ (`OpenPI` 组合部署) | ✅ *(冻结 Pi0.5 特征提供者)* | ➖ | ➖ *(定长块同步执行)* |
 | **Pi0.5-Memory** | ➖ *(WS)* | ➖ | [✅](examples/configs/infer/pi05_memory.yaml) (`MemoryWS`) | ✅（`TorchPi05Engine` + `FrozenVisionEngine`） | ✅ *(同步 `MemorySession`)* | ✅ *(同步重叠)* |
-| **Pi0** (`BC` / `RECAP`) | [✅](examples/configs/infer/pi0.yaml) | ✅ | ✅ (`OpenPI`) | ➖ *(原生 Eager Torch)* | [✅](examples/configs/infer/pi0_rtc.yaml) | ✅（含 `AsyncPolicySession`） |
-| **Pi0-Memory** | [✅](examples/configs/infer/pi0_memory.yaml) | ➖ | ✅ (`MemoryWS`) | ✅（`FrozenVisionEngine`） | ✅ *(同步 `MemorySession`)* | ✅ *(同步重叠)* |
+| **Pi0** (`BC` / `RECAP`) | [✅](examples/configs/infer/pi0.yaml) | ✅ | ✅ (`OpenPI`) | ✅（`TorchPi0Engine` 动态延迟单图重放） | [✅](examples/configs/infer/pi0_rtc.yaml) | ✅（含 `AsyncPolicySession`） |
+| **Pi0-Memory** | [✅](examples/configs/infer/pi0_memory.yaml) | ➖ | ✅ (`MemoryWS`) | ✅（`TorchPi0Engine` + `FrozenVisionEngine`） | ✅ *(同步 `MemorySession`)* | ✅ *(同步重叠)* |
 | **GR00T-N1.7** (`BC` / `RECAP`) | [✅](examples/configs/infer/groot.yaml) | ✅ | ✅ (`OpenPI`) | ➖ *(SDPA / Flash)* | ➖ | ✅（`blend` + `AsyncPolicySession`） |
 | **GR00T-Memory** | [✅](examples/configs/infer/groot_memory.yaml) | ➖ | ✅ (`MemoryWS`) | ✅（`FrozenVisionEngine` + 历史 KV 缓存） | ➖ | ✅ *(同步 `blend` 重叠)* |
 

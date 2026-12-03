@@ -141,6 +141,57 @@ def build_prefix_timesteps(
     return timesteps
 
 
+@torch.no_grad()
+def prepare_guided_schedule(
+    prefix_actions: torch.Tensor, *, batch_size: int, action_horizon: int, total_dim: int,
+    inference_delay: int, execution_horizon: int, num_steps: int,
+    valid_action_dim: int | None = None, schedule: str = "exp", max_guidance_weight: float = 10.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Prepare fixed-shape PiGDM inputs once per observation chunk."""
+    if num_steps <= 0:
+        raise ValueError("num_steps must be positive.")
+    target, length, dim = pad_prefix_tensor(
+        prefix_actions.float(), batch_size=batch_size, action_horizon=action_horizon,
+        action_dim=total_dim,
+    )
+    if valid_action_dim is not None:
+        dim = min(dim, valid_action_dim)
+    end = min(length, execution_horizon)
+    steps = get_prefix_weights(inference_delay, end, action_horizon, schedule=schedule,
+                               device=target.device)
+    dims = torch.arange(total_dim, device=target.device) < dim
+    weights = steps[None, :, None] * dims[None, None, :]
+    times = target.new_tensor([1.0 - k / num_steps for k in range(num_steps)])
+    betas = compute_guidance_weight(times, max_guidance_weight=max_guidance_weight)
+    return target, weights, betas
+
+
+def guided_vjp_velocity(
+    x_t: torch.Tensor, *, time: float | torch.Tensor,
+    denoiser_fn: Callable[[torch.Tensor], torch.Tensor], target: torch.Tensor,
+    weights: torch.Tensor, beta: torch.Tensor,
+) -> torch.Tensor:
+    """Evaluate the PiGDM velocity with a local input-only VJP."""
+    with torch.inference_mode(False), torch.enable_grad():
+        x_in = x_t.detach()
+        if x_in.is_inference():
+            x_in = x_in.clone()
+        x_in.requires_grad_(True)
+        v_t = denoiser_fn(x_in)
+        t = torch.as_tensor(time, device=x_in.device, dtype=torch.float32)
+        if t.is_inference():
+            t = t.clone()
+        while t.ndim < x_in.ndim:
+            t = t.unsqueeze(-1)
+        x0_hat = x_in.float() - t * v_t.float()
+        with torch.no_grad():
+            err = (target - x0_hat) * weights
+        correction = torch.autograd.grad(x0_hat, x_in, grad_outputs=err.detach(),
+                                         retain_graph=False)[0]
+        with torch.no_grad():
+            return (v_t.float() - beta * correction.float()).to(v_t.dtype).detach()
+
+
 def guided_denoise_step(
     x_t: torch.Tensor,
     *,

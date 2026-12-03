@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from dataclasses import dataclass
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest import mock
@@ -376,6 +377,7 @@ class FSDP2ConfigurationTest(unittest.TestCase):
                 self.assertEqual(plugin.mixed_precision_policy.param_dtype, torch.bfloat16)
                 self.assertEqual(plugin.mixed_precision_policy.reduce_dtype, torch.float32)
                 self.assertIsNone(plugin.mixed_precision_policy.output_dtype)
+                self.assertIs(plugin.mixed_precision_policy.cast_forward_inputs, False)
                 self.assertIs(plugin.auto_wrap_policy, transformer_auto_wrap_policy)
                 self.assertEqual(plugin.transformer_cls_names_to_wrap, ["Block", "Encoder1DBlock"])
                 for field in ("use_orig_params", "sync_module_states", "forward_prefetch",
@@ -383,6 +385,55 @@ class FSDP2ConfigurationTest(unittest.TestCase):
                     self.assertIsNone(getattr(plugin, field), field)
                 self.assertFalse(plugin.activation_checkpointing)
                 self.assertFalse(plugin.cpu_ram_efficient_loading)
+
+    def test_pre_forward_preserves_nested_batch_precision(self):
+        from torch.distributed.fsdp._fully_shard._fsdp_state import FSDPState
+
+        @dataclass
+        class Observation:
+            images: dict
+            mask: torch.Tensor
+            ids: torch.Tensor
+
+        actions = torch.tensor([0.12345, -0.99999])
+        image = torch.tensor([[[0.23456, 0.45678, -0.78901]]])
+        positions = torch.arange(512, 521, dtype=torch.float32).reshape(1, 3, 3)
+        obs = Observation({"base": (image,)}, torch.tensor([True, False]), torch.tensor([519]))
+        policy = _build_fsdp_plugin(Config({"version": 2})).mixed_precision_policy
+        override = _build_fsdp_plugin(Config({"version": 2, "cast_forward_inputs": True}))
+        self.assertIs(override.mixed_precision_policy.cast_forward_inputs, True)
+        for candidate in (policy, override.mixed_precision_policy):
+            with self.subTest(cast=candidate.cast_forward_inputs):
+                # Exercise the real cast hook without device movement or sharding.
+                state = SimpleNamespace(
+                    _mp_policy=candidate, _training_state=None, _fsdp_param_group=None,
+                    _states_to_forward_prefetch=(),
+                    _root_pre_forward=lambda module, args, kwargs: (args, kwargs),
+                )
+                (batch,), kwargs = FSDPState._pre_forward(
+                    state, torch.nn.Identity(), ({"obs": obs, "actions": actions},),
+                    {"positions": positions},
+                )
+                actual_image = batch["obs"].images["base"][0]
+                for actual, original in ((batch["obs"].mask, obs.mask), (batch["obs"].ids, obs.ids)):
+                    torch.testing.assert_close(actual, original, atol=0, rtol=0)
+                for actual, original in ((batch["actions"], actions), (actual_image, image)):
+                    if candidate.cast_forward_inputs:
+                        torch.testing.assert_close(actual, original.bfloat16(), atol=0, rtol=0)
+                        self.assertFalse(torch.equal(actual.float(), original))
+                    else:
+                        torch.testing.assert_close(actual, original, atol=0, rtol=0)
+                expected_positions = (torch.tensor(
+                    [512, 512, 512, 516, 516, 516, 520, 520, 520], dtype=torch.bfloat16
+                ).reshape_as(positions) if candidate.cast_forward_inputs else positions)
+                torch.testing.assert_close(kwargs["positions"], expected_positions, atol=0, rtol=0)
+
+    def test_cast_forward_inputs_requires_a_boolean(self):
+        for value in ("false", 1, None):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                ValueError, r"runtime\.fsdp\.cast_forward_inputs must be a boolean for FSDP2\."
+            ):
+                _build_fsdp_plugin(Config({"version": 2, "cast_forward_inputs": value}))
 
     def test_defaults_and_explicit_reshard(self):
         plugin = _build_fsdp_plugin(Config({}))

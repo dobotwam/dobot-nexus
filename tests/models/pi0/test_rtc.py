@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -30,6 +31,8 @@ def config(root, mode, *overrides):
         common.extend(
             [
                 "model.artifact=null",
+                "runtime.compile=false",
+                "runtime.cuda_graph=false",
                 "model.inference_parameter_precision=fp32",
                 "data.field_mapping.images.base=observation.images.top_camera",
                 "data.field_mapping.images.left_wrist=observation.images.left_camera",
@@ -109,8 +112,8 @@ class Pi0RTCTest(unittest.TestCase):
             torch.optim.SGD(train.parameters(), lr=0.001).step()
             torch.save(train.core_model.state_dict(), weights)
 
-            infer = Pi0Model.from_config(config(self.root, "infer"), mode="infer").eval()
-            infer.requires_grad_(False)
+            infer = Pi0Model.from_config(config(self.root, "infer"), mode="infer")
+            self.assertFalse(any(p.requires_grad for p in infer.core_model.parameters()))
             infer.adapter.pipeline.tokenize_prompt = lambda *args, **kwargs: (
                 np.ones(16, np.int64),
                 np.ones(16, bool),
@@ -131,9 +134,14 @@ class Pi0RTCTest(unittest.TestCase):
                     rtc = RTCGuidanceOptions(
                         mode=mode, prefix_actions=prefix, inference_delay=2, execution_horizon=4
                     )
-                    result = infer.predict_action_chunk(
-                        observation, SamplingOptions(seed=7, num_steps=3, rtc=rtc)
-                    )
+                    engine = infer._ensure_torch_engine()
+                    with patch.object(engine, "sample_actions", wraps=engine.sample_actions) as sample:
+                        result = infer.predict_action_chunk(
+                            observation, SamplingOptions(seed=7, num_steps=3, rtc=rtc)
+                        )
+                    if mode == "guided":
+                        self.assertIn("rtc_guided_target", sample.call_args.kwargs)
+                        self.assertTrue(all(p.grad is None for p in infer.core_model.parameters()))
                     self.assertEqual(result.aux["rtc"]["mode"], mode)
                     self.assertEqual(result.actions.shape, (1, 6, 4))
                     self.assertTrue(np.isfinite(result.actions).all())

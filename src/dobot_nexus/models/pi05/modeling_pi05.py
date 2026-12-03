@@ -18,12 +18,12 @@ from dobot_nexus.models.pi05.data_adapter_pi05 import Pi05DataAdapter
 from dobot_nexus.models.pi05.torch_core.source import load_core_source
 from dobot_nexus.models.pi05.training import load_core_checkpoint
 from dobot_nexus.modules.rtc import (
-    guided_denoise_step,
     masked_rtc_loss,
     rtc_training_metrics,
     sample_inference_delays,
 )
 from dobot_nexus.modules.rtc.blending import apply_rtc_blend
+from dobot_nexus.modules.rtc.guidance import prepare_guided_schedule
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -66,6 +66,9 @@ class Pi05Model(BaseVLAModule):
 
                 configure_input_dtype_linears(self.core_model)
         self.loaded_checkpoint = self._load_core_checkpoint()
+        if mode == "infer":
+            self.core_model.requires_grad_(False)
+            self.core_model.eval()
         meta_parameters = [
             name for name, value in self.core_model.named_parameters() if value.is_meta
         ]
@@ -211,6 +214,20 @@ class Pi05Model(BaseVLAModule):
             },
         )
 
+    def _get_torch_engine(self):
+        if self.torch_engine is None:
+            from dobot_nexus.models.pi05.openpi_torch import TorchPi05Engine
+
+            self.torch_engine = TorchPi05Engine(
+                self.core_model,
+                compile=self.pi05_config.torch_compile,
+                cuda_graph=self.pi05_config.cuda_graph,
+                compile_mode=self.pi05_config.torch_compile_mode,
+                preserve_precision=self.pi05_config.torch_compile_preserve_precision,
+                max_graphs=self.pi05_config.cuda_graph_max_entries,
+            )
+        return self.torch_engine
+
     def _prepare_sampling_inputs(self, observation, options, device, *, guided=False):
         encoded = self.adapter.move_encoded(self.adapter.encode_observation(observation), device)
         generator = None
@@ -285,31 +302,25 @@ class Pi05Model(BaseVLAModule):
                 )
                 eff_delay = min(int(rtc.inference_delay), exec_horizon)
 
-                def _guided_step(x_t, t_val, denoiser_fn):
-                    return guided_denoise_step(
-                        x_t,
-                        time=t_val,
-                        prefix_actions=prefix_tensor[:, :valid_len],
-                        inference_delay=eff_delay,
-                        execution_horizon=exec_horizon,
-                        denoiser_fn=denoiser_fn,
-                        valid_action_dim=self.pi05_config.action_dim,
-                        schedule=rtc.prefix_schedule,
-                        max_guidance_weight=rtc.max_guidance_weight,
-                    )
-
+                target, weights, betas = prepare_guided_schedule(
+                    prefix_tensor[:, :valid_len], batch_size=observation.batch_size,
+                    action_horizon=self.pi05_config.action_horizon,
+                    total_dim=self.pi05_config.model_action_dim, num_steps=num_steps,
+                    inference_delay=eff_delay, execution_horizon=exec_horizon,
+                    valid_action_dim=self.pi05_config.action_dim,
+                    schedule=rtc.prefix_schedule, max_guidance_weight=rtc.max_guidance_weight,
+                )
                 with torch.autocast(
                     device_type=parameter.device.type,
                     dtype=compute_dtype,
                     enabled=autocast_enabled,
                 ):
-                    actions = self.core_model.sample_actions(
+                    actions = self._get_torch_engine().sample_actions(
                         encoded.observation,
+                        rtc_guided_target=target, rtc_guided_weights=weights, rtc_guided_betas=betas,
                         num_steps=num_steps,
                         noise=noise,
                         rng=generator,
-                        _step_fn=_guided_step,
-                        _cache_memory=getattr(self.core_model, "memory_encoder", None) is not None,
                         **encoded.model_kwargs,
                     )
             rtc_aux = {
@@ -322,17 +333,6 @@ class Pi05Model(BaseVLAModule):
                 observation, options, parameter.device
             )
             started = time.perf_counter()
-            if self.torch_engine is None:
-                from dobot_nexus.models.pi05.openpi_torch import TorchPi05Engine
-
-                self.torch_engine = TorchPi05Engine(
-                    self.core_model,
-                    compile=self.pi05_config.torch_compile,
-                    cuda_graph=self.pi05_config.cuda_graph,
-                    compile_mode=self.pi05_config.torch_compile_mode,
-                    preserve_precision=self.pi05_config.torch_compile_preserve_precision,
-                    max_graphs=self.pi05_config.cuda_graph_max_entries,
-                )
             extra_sample_kwargs: dict[str, object] = {}
             if rtc_mode == "prefix" and rtc is not None:
                 if not hasattr(self.adapter, "encode_prefix_actions"):
@@ -353,7 +353,7 @@ class Pi05Model(BaseVLAModule):
                 dtype=compute_dtype,
                 enabled=autocast_enabled,
             ):
-                actions = self.torch_engine.sample_actions(
+                actions = self._get_torch_engine().sample_actions(
                     encoded.observation,
                     num_steps=num_steps,
                     noise=noise,

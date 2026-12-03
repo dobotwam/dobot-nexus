@@ -8,8 +8,8 @@ Dobot Nexus 在公共契约层（`core/contracts.py`）、共享计算模块（`
 
 | 模式 (`mode`) | 是否需要重训 | 适用模型范围 | 机制说明 | 推理加速兼容性 |
 | --- | --- | --- | --- | --- |
-| **`prefix`（训练期 RTC / TTAC）** | 是（开启 `model.rtc.enabled: true`） | 流匹配 VLA（`Pi05Model`、`Pi05ReCapModel`、`Pi05MemoryModel`、`Pi0Model`） | 训练期按延迟分布采样 $d$，前缀 $[0, d)$ 输入干净动作并置流时间步 $t=0$，损失仅计算后缀 $[d, H)$；推理期直接注入已承诺前缀动作，零反向传播开销 | 支持 `torch.inference_mode()`、`torch.compile` 与 Pi0.5 **全采样器 CUDA Graph** |
-| **`guided`（推理期 $\Pi\text{GDM}$ 引导）** | **否（零样本兼容已有权重）** | 任意流匹配 VLA Checkpoint | 在每步去噪中通过单步干净动作估计 $\hat{x}_0 = x_t - t v_t$ 与软掩码 $W_i$ 计算对 $x_t$ 的伪逆 VJP 修正项，仅约束有效动作维度 `[:action_dim]` | 前缀视觉/语言 KV Cache 仅计算一次，后缀逐步 VJP |
+| **`prefix`（训练期 RTC / TTAC）** | 是（开启 `model.rtc.enabled: true`） | 流匹配 VLA（`Pi05Model`、`Pi05ReCapModel`、`Pi05MemoryModel`、`Pi0Model`） | 训练期按延迟分布采样 $d$，前缀 $[0, d)$ 输入干净动作并置流时间步 $t=0$，损失仅计算后缀 $[d, H)$；推理期直接注入已承诺前缀动作，零反向传播开销 | 支持 `torch.inference_mode()`、`torch.compile` 与 Pi0.5 / Pi0 **共享全采样器 CUDA Graph**（动态延迟单图复用） |
+| **`guided`（推理期 $\Pi\text{GDM}$ 引导）** | **否（零样本兼容已有权重）** | 任意流匹配 VLA Checkpoint | 冻结推理参数、每块预计算一次固定形状调度张量（`target` / `weights` / `betas`），并在每步去噪中通过 $\hat{x}_0 = x_t - t v_t$ 计算仅对输入 $x_t$ 的局部 VJP 修正项，仅约束有效动作维度 `[:action_dim]` | 接入共享 `TorchSamplerEngine`：**Eager SigLIP + 编译 PaliGemma 预填充 + AOTAutograd 编译后缀 VJP + 缓存 AdaRMS 调制 + 单图全采样器 CUDA Graph**（不同 `delay` / `horizon` / `schedule` 复用同一张图） |
 | **`blend`（通用动作块软融合）** | **否** | **允许 RTC 的 `BaseVLAModule`**（含非流匹配/黑盒策略） | 在公共解码动作空间 `[B, H, A]` 按 `exp` / `linear` / `ones` / `zeros` 权重平滑融合旧块剩余前缀与新预测动作块 | 完全兼容模型任意推理后端 |
 | **`auto`（默认自动路由）** | 自动识别 | **允许 RTC 的 VLA 策略** | 若加载的 Artifact 由训练期 RTC 产出则自动选用 `prefix`；否则若模型支持流引导则选用 `guided`；其他通用 `BaseVLAModule` 自动回退 `blend` | 自动匹配最优路径 |
 
@@ -115,6 +115,13 @@ with policy.create_session() as session:
   ```
 - **HTTP `POST /predict`**：在 `options.rtc` 中传入 `{ "mode": "auto", "prefix_actions": [...], "inference_delay": 4, "execution_horizon": 16 }`。
 - **OpenPI WebSocket（`NexusOpenPiPolicy`）**：握手元数据包含 `"supports_rtc": true`；推理载荷中可附带 `"rtc": {"mode": "auto", "prefix_actions": leftover_np, "inference_delay": 4}`。
+
+### 3.3 推理期 `guided`（$\Pi\text{GDM}$）加速机制
+
+`Pi05Model` 与 `Pi0Model` 在 `mode="infer"` 下会自动冻结 `core_model` 参数，并通过共享的 `TorchSamplerEngine` 对 `mode="guided"` 进行全链路加速：
+- **每块一次预计算调度**：`prepare_guided_schedule` 在进入采样器前一次性生成固定形状的 `rtc_guided_target` / `rtc_guided_weights` / `rtc_guided_betas` 张量，使不同 `inference_delay`、`execution_horizon`、`prefix_schedule` 与 `max_guidance_weight` 共享**单次 CUDA Graph 捕获**（零重复捕获）。
+- **分层编译边界（精度与吞吐平衡）**：`guided` 路径保留 SigLIP 视觉编码 eager 以避免 10 步 VJP 放大视觉 BF16 融合舍入误差，仅编译 PaliGemma 前缀预填充（`_llm_fn`）与后缀 AOTAutograd 输入专属 VJP（`run_suffix`），并复现缓存的 AdaRMS 时间步调制；非引导路径（`prefix` / `off`）及 `legacy` / `openpi` 算子档位保持原样。
+- **B300 单卡参考性能（Pi0.5，`compile_mode="default"` + CUDA Graph，10 步去噪）**：`guided` 中位数延迟由基线 eager `1,624.6 ms/chunk` 降至 **`49.6 ms/chunk`（`32.7×` 加速）**，在 `d=2/4/6`、`exp`/`linear` 全部用例保持 N1 等效精度（`max_rmse = 0.001685`、`cosine ≥ 0.999976`），同时 `prefix` 保持 **`30.1 ms/chunk`** 与 N0 逐位一致。
 
 ---
 

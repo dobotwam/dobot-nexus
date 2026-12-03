@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sys
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -72,13 +74,18 @@ class FlowTest(unittest.TestCase):
         source = load_core_source()
         module = sys.modules[source.package_name + ".pi0"]
 
-        class Core:
+        class Core(torch.nn.Module):
+            compute_loss = module.Pi0.compute_loss
             embed_dtype = torch.bfloat16
             action_horizon = 2
-            action_out_proj = torch.nn.Linear(2, 2, bias=False).to(torch.bfloat16)
+
+            def __init__(self):
+                super().__init__()
+                self.action_out_proj = torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
+                self.register_buffer("prefix", torch.zeros(1, 1, 2, dtype=torch.float32))
 
             def embed_prefix(self, observation):
-                return torch.zeros(1, 1, 2), torch.ones(1, 1, dtype=torch.bool), torch.zeros(1)
+                return self.prefix, torch.ones(1, 1, dtype=torch.bool), torch.zeros(1)
 
             def embed_suffix(self, observation, actions, time):
                 self.actions, self.time = actions, time
@@ -99,38 +106,57 @@ class FlowTest(unittest.TestCase):
             image_masks={},
             state=torch.zeros(1, 32),
         )
-        return module.Pi0.compute_loss, Core(), observation
+        return Core(), observation
 
-    def test_interpolation_target_and_loss_remain_float32_and_backward_works(self):
-        compute, core, observation = self.core_and_inputs()
+    def test_training_step_preserves_fp32_supervision_with_bf16_weights(self):
+        from dobot_nexus.models.pi05.modeling_pi05 import Pi05Model
+        from dobot_nexus.modules.rtc import TrainRTCConfig
+
+        core, observation = self.core_and_inputs()
         actions = torch.tensor([[[0.12345, 0.23456], [0.45678, -0.99999]]])
         noise = torch.tensor([[[0.82347, -0.51432], [0.71029, 0.09128]]])
         time = torch.tensor([0.573829])
-        loss = compute(core, observation, actions, noise=noise, time=time)
-        expected_x = time[:, None, None] * noise + (1 - time[:, None, None]) * actions
+        model = Pi05Model.__new__(Pi05Model)
+        torch.nn.Module.__init__(model)
+        model.mode = "train"
+        model.core_model = core
+        model.pi05_config = SimpleNamespace(rtc=TrainRTCConfig())
+        expected_actions = actions.clone()
+        with (
+            mock.patch.object(core, "compute_loss", wraps=core.compute_loss) as compute_loss,
+            torch.autocast("cpu", enabled=False),
+        ):
+            loss = model({
+                "observation": observation, "actions": actions,
+                "model_kwargs": {"noise": noise, "time": time},
+            }).loss
+        torch.testing.assert_close(compute_loss.call_args.args[1], expected_actions, rtol=0, atol=0)
+        expected_x = time[:, None, None] * noise + (1 - time[:, None, None]) * expected_actions
         torch.testing.assert_close(core.actions, expected_x, rtol=0, atol=0)
         torch.testing.assert_close(core.time, time, rtol=0, atol=0)
         v = core.action_out_proj(expected_x.to(torch.bfloat16)).float()
-        torch.testing.assert_close(loss, ((v - (noise - actions)) ** 2).mean(-1), rtol=0, atol=0)
+        expected_loss = ((v - (noise - expected_actions)) ** 2).mean(-1).mean()
+        torch.testing.assert_close(loss, expected_loss, rtol=0, atol=0)
         self.assertEqual(loss.dtype, torch.float32)
-        loss.mean().backward()
+        self.assertEqual(core.prefix.dtype, torch.float32)
+        loss.backward()
         self.assertTrue(torch.isfinite(core.action_out_proj.weight.grad).all())
 
     def test_flow_rng_isolated_and_checkpoint_rng_restore_repeats_training(self):
         from dobot_nexus.training.resume import capture_rng_state, restore_rng_state
 
-        compute, core, observation = self.core_and_inputs()
+        core, observation = self.core_and_inputs()
         actions = torch.zeros(1, 2, 2)
         rng = torch.Generator().manual_seed(4)
         before = torch.get_rng_state()
-        first = compute(core, observation, actions, train=True, rng=rng)
+        first = core.compute_loss(observation, actions, train=True, rng=rng)
         self.assertTrue(torch.equal(before, torch.get_rng_state()))
         rng.manual_seed(4)
-        torch.testing.assert_close(first, compute(core, observation, actions, train=True, rng=rng))
+        torch.testing.assert_close(first, core.compute_loss(observation, actions, train=True, rng=rng))
         state = capture_rng_state()
-        expected = compute(core, observation, actions, train=True, rng=torch.default_generator)
+        expected = core.compute_loss(observation, actions, train=True, rng=torch.default_generator)
         restore_rng_state(state)
-        actual = compute(core, observation, actions, train=True, rng=torch.default_generator)
+        actual = core.compute_loss(observation, actions, train=True, rng=torch.default_generator)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
